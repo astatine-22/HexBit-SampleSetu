@@ -9,12 +9,12 @@ const FEATURES = [
   { icon: <IconScan/>, title: '1. Permanent 1D Barcode', text: 'Tamper-evident tube labels generated at collection point' },
   { icon: <IconHandshake/>, title: '2. QR + Offline OTP Handoff', text: 'Two-party offline cryptographic OTP verification' },
   { icon: <IconLink/>, title: '3. Hash-Chained Offline Sync', text: 'Cryptographic ledger syncing automatically when online' },
-  { icon: <IconShield/>, title: '4. Locked Report Authorisation', text: 'Verifiable, tamper-proof lab results strictly authorized' },
+  { icon: <IconShield/>, title: '4. Locked Report Authorisation', text: 'External lab results locked and pathologist-authorised, never edited after release' },
 ];
 
 const ROLE_CARDS = [
   ['$collector','Collector','Field','Pre-seal volume + cold-pack check at the PHC, affixes the 1D barcode, issues the handoff TOTP.'],
-  ['$courier','Courier','Field','Accepts custody with TOTP, records transit temperatures and delays/breaches on the PHC→Lab route.'],
+  ['$courier','Courier','Field','Accepts custody with TOTP, records transit temperatures and delays/breaches on the PHC→External Lab route.'],
   ['$labtech','Lab Technician','Verification','Receives with TOTP, QC-accepts or rejects with reason, enters and LOCKS the result. Cannot authorise.'],
   ['$pathologist','Authorising Pathologist','Verification','Separate final sign-off: only role that can authorise a locked report. Blocked automatically on QC rejection, excursion or broken seal.'],
   ['$supervisor','Supervising Clinician / MO','Oversight','Views the verifiable journey + exception queue; orders recollection (new tube) or reassignment to another lab/courier.'],
@@ -39,9 +39,9 @@ export default function Landing({ goDemo }) {
       <main>
         <section className="hero">
           <div>
-            <span className="pill">Health-Tech &amp; Cold-Chain Integrity</span>
+            <span className="pill">Rural India · Public Health Diagnostics</span>
             <h1>Every Specimen Verified.<br/>Zero Ghost Reports.</h1>
-            <p className="sub">Rural PHC-to-Lab sample integrity, cold-chain tracking, and offline-first hash-chained custody.</p>
+            <p className="sub">From PHC to courier to external lab: accurate reports back to the patient in 24–48 hours instead of 15-day delays, with offline-first hash-chained custody.</p>
             <div className="hero-ctas">
               <button className="btn btn-teal" onClick={goDemo}>Open Live Demo</button>
               <a className="btn btn-outline" href="#architecture">View Architecture</a>
@@ -72,9 +72,9 @@ export default function Landing({ goDemo }) {
             <div className="compare-col bad">
               <h3>🗒 Rural PHC reality today</h3>
               <ul>
+                <li>Reports take 15 days or more — patients make repeat trips or give up</li>
                 <li>Paper registers: “dispatched” at the PHC, never acknowledged at the lab</li>
                 <li>Inadequate volumes &amp; warm cold-boxes discovered only after transport</li>
-                <li>Contradictory timestamps and duplicate records across facilities</li>
                 <li>Rejected samples quietly shown as “completed / tested”</li>
               </ul>
             </div>
@@ -85,6 +85,7 @@ export default function Landing({ goDemo }) {
                 <li>Every transfer proven in person: signed QR + expiring TOTP — GPS alone proves nothing</li>
                 <li>Pre-seal volume &amp; 2–8°C cold-chain checks before the journey starts</li>
                 <li>One hash-chained ledger reconciles offline events by chain order, not clock time</li>
+                <li>Accurate report back to the patient in 24–48 hours — or an honest “not yet”</li>
                 <li>REJECTED is structurally locked — no report can ever be faked into existence</li>
               </ul>
             </div>
@@ -98,9 +99,9 @@ export default function Landing({ goDemo }) {
             <div className="panel"><span className="step-num">1</span><h3>Collect at the PHC</h3><p>A permanent 1D barcode (<span className="hash-mono">BC-00412</span>) is generated at the bedside and affixed to the tamper-evident tube. The patient is referenced by pseudonymised code only — no names on labels. Packing temperature is recorded immediately.</p></div>
             <div className="panel"><span className="step-num">2</span><h3>Hand off, two-party verified</h3><p>The collector issues a 6-digit TOTP (HMAC, 30-second window); the courier's device recomputes the same code locally from the shared route key — no internet, no SMS. The code travels by voice and expires; a wrong or expired code is refused and logged. GPS never substitutes for this proof.</p></div>
             <div className="panel"><span className="step-num">3</span><h3>Transit under cold chain</h3><p>Each reading must stay within {TEMP_MIN}–{TEMP_MAX}°C. One excursion (a box left in the sun at 11.3°C on the demo route) flags the specimen permanently: it can be quarantined for recollection, never quietly authorised.</p></div>
-            <div className="panel"><span className="step-num">4</span><h3>Receive, QC &amp; lock the result</h3><p>The lab repeats the TOTP handoff, then QC-checks volume, seal and temperatures: <strong>accept</strong> for testing, or <strong>reject with a coded reason</strong> — a rejected barcode is terminal and can never read as “completed”. Accepted results are locked into the chain; editing one later breaks verification at that exact sequence.</p></div>
+            <div className="panel"><span className="step-num">4</span><h3>Receive, QC &amp; lock the result at the external lab</h3><p>The external lab repeats the TOTP handoff, then QC-checks volume, seal and temperatures: <strong>accept</strong> for testing, or <strong>reject with a coded reason</strong> — a rejected barcode is terminal and can never read as “completed”. Accepted results are locked into the chain; editing one later breaks verification at that exact sequence.</p></div>
             <div className="panel"><span className="step-num">5</span><h3>Authorise (only the pathologist)</h3><p>“Ghost reports” — results invented without a real specimen journey — are impossible by construction: no chain, no authorisation. Any other role attempting it is refused and counted.</p></div>
-            <div className="panel"><span className="step-num">6</span><h3>Patient verifies, later</h3><p>The patient presents barcode + patient code and sees a report <em>only</em> if it was authorised. Before that, the honest answer is “no authorised report exists yet.”</p></div>
+            <div className="panel"><span className="step-num">6</span><h3>Patient gets results in 24–48 hours</h3><p>Instead of the usual 15-day wait, the patient presents barcode + patient code and sees an accurate report within 24–48 hours of collection — <em>only</em> if it was authorised. Before that, the honest answer is “no authorised report exists yet.”</p></div>
           </div>
         </section>
 
@@ -141,11 +142,12 @@ export default function Landing({ goDemo }) {
             <div className="arch-flow">
               <span className="arch-node">PHC device<br/><span className="muted small">collect · barcode · OTP</span></span><span className="arch-arrow">→</span>
               <span className="arch-node">Courier<br/><span className="muted small">OTP accept · temp</span></span><span className="arch-arrow">→</span>
-              <span className="arch-node">District Lab<br/><span className="muted small">OTP receive · lock result</span></span><span className="arch-arrow">→</span>
+              <span className="arch-node">External Lab<br/><span className="muted small">OTP receive · lock result</span></span><span className="arch-arrow">→</span>
               <span className="arch-node">Pathologist<br/><span className="muted small">authorise</span></span><span className="arch-arrow">→</span>
-              <span className="arch-node">Ledger sync<br/><span className="muted small">when online</span></span>
+              <span className="arch-node">Patient<br/><span className="muted small">24–48h report</span></span>
             </div>
             <p style={{marginTop:14}}>State persists on-device (<span className="hash-mono">localStorage</span>), so a dead battery or a tunnel on the route loses nothing. The QR on each tube carries <span className="hash-mono">specimenId · patientCode · testType · chainHead</span> for ground-truth checks at any desk.</p>
+            <p className="small muted" style={{marginTop:10}}>India DPDP Act: patient PII is encrypted at rest with AES-256-GCM, and tubes carry only pseudonymised <span className="hash-mono">PAT-xxxx</span> labels.</p>
             <button className="btn btn-teal" onClick={goDemo}>Open Live Demo</button>
           </div>
         </section>
