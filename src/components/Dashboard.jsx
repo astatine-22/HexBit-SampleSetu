@@ -1,14 +1,37 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Logo, RealBarcode, RealQR, IconWifiOff, IconThermo } from './art.jsx';
 import { qrPayloadFor, nextHandoffStage, assessQrPayload } from '../lib/codes.js';
 import { ScannerModal, PrintLabelModal, JudgeGuide } from './tools.jsx';
+import { DemoDrawer } from './AuthScreen.jsx';
 import { useStore } from '../lib/store.jsx';
 import * as D from '../lib/domain.js';
 import { shortHash } from '../lib/sha256.js';
 
-const ROLE_TIERS = { collector:'Field', courier:'Field', labtech:'Verification', pathologist:'Verification', supervisor:'Oversight', auditor:'Oversight' };
+const ROLE_LABELS = {
+  PHC_STAFF: 'PHC Nurse / Collection Staff',
+  COURIER: 'Courier',
+  LAB_TECH: 'Lab Technician',
+  PATHOLOGIST: 'Authorising Pathologist',
+  SUPERVISOR_MO: 'Supervising Clinician / MO',
+  DISTRICT_ADMIN: 'District Admin / Auditor',
+};
 const qrFor = (spec, ledger, signKey = null) => qrPayloadFor({ id: spec.id, patCode: spec.patCode, stage: nextHandoffStage(spec), counter: spec.pendingOtpCounter ?? D.totpCounter(), prevHash: ledger.length ? ledger[ledger.length-1].hash : D.GENESIS, signKey });
 const fmt = ts => new Date(ts).toLocaleString(undefined, { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
+const BLOOD_GROUPS = ['Unknown', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+const emptyPatientForm = () => ({
+  name:'', age:'', dob:'', sex:'', phone:'', familyPhone:'', useFamilyPhone:false,
+  village:'', bloodGroup:'Unknown', abhaId:'', consent:false,
+});
+const last4 = v => String(v || '').replace(/\D/g, '').slice(-4);
+const patientMeta = p => {
+  if (!p) return '';
+  const bits = [];
+  if (p.age || p.sex) bits.push(`${p.age || '—'}${p.sex || ''}`);
+  if (p.village) bits.push(p.village);
+  const phone4 = last4(p.phone);
+  bits.push(phone4 ? `••••${phone4}` : '••••----');
+  return bits.join(' • ');
+};
 
 export default function Dashboard({ goHome }) {
   const S = useStore();
@@ -20,8 +43,16 @@ export default function Dashboard({ goHome }) {
   const pending = state.ledger.filter(e => e.sync === 'pending').length;
   const chain = useMemo(() => D.verifyChain(state.ledger), [state.ledger]);
 
+
   // forms
-  const [cForm, setCForm] = useState({ patCode:'PAT-2407', testType:D.TEST_TYPES[0], phc:D.PHCS[0], packTemp:'4.0', sealIntact:false, coldPackOk:false, volumeMl:'4', assignedLab:D.LABS[0] });
+  const [cForm, setCForm] = useState({ patCode:'', testType:D.TEST_TYPES[0], phc:D.PHCS[0], packTemp:'4.0', sealIntact:false, coldPackOk:false, volumeMl:'4', assignedLab:D.LABS[0], recollectionOf:'' });
+  const [patientTab, setPatientTab] = useState('existing'); // 'existing' | 'new'
+  const [patientQuery, setPatientQuery] = useState('');
+  const [comboOpen, setComboOpen] = useState(false);
+  const [comboIndex, setComboIndex] = useState(0);
+  const [npForm, setNpForm] = useState(emptyPatientForm);
+  const [handout, setHandout] = useState(null);
+  const patientInputRef = useRef(null);
   const [otpInput, setOtpInput] = useState('');
   const [tempInput, setTempInput] = useState('4.5');
   const [resultInput, setResultInput] = useState('');
@@ -29,12 +60,151 @@ export default function Dashboard({ goHome }) {
   const [pvOut, setPvOut] = useState(null);
   const [chainReport, setChainReport] = useState(null);
   const [printSpec, setPrintSpec] = useState(null);
-  const [showLogin, setShowLogin] = useState(false);
-  const [loginForm, setLoginForm] = useState({ email: '', password: '' });
   // Enterprise/ops surfaces (server alerts, notification outbox, SLA sweep,
   // FHIR/LIMS/BLE/metrics/backup diagnostics) are hidden by default for the
   // hackathon view; a technical judge opts in explicitly.
   const [showOps, setShowOps] = useState(false);
+
+  // Route each signed-in staff member to their natural default workspace.
+  useEffect(() => {
+    const r = S.auth?.user?.role;
+    if (!r) return;
+    setTab(r === 'PHC_STAFF' ? 'collect'
+      : (r === 'SUPERVISOR_MO' || r === 'DISTRICT_ADMIN') ? 'oversight'
+      : 'specimens');
+  }, [S.auth?.user?.role]);
+
+  const authUser = S.auth?.user;
+  const roleLabel = ROLE_LABELS[authUser?.role] || D.ROLES[state.role].label;
+  const facility = authUser?.facility_id || D.ROLES[state.role].home;
+
+  // Existing patients come from the custody ledger (pseudonym only) plus the
+  // bounded local intake cache. Specimen/lab surfaces still see PAT-... only.
+  const canSeeFullName = ['collector','supervisor','auditor'].includes(state.role);
+  const knownPatients = useMemo(() => {
+    const map = new Map();
+    for (const s of [...state.specimens].reverse()) {
+      if (s?.patCode && !map.has(s.patCode)) {
+        map.set(s.patCode, {
+          code: s.patCode, name:'', maskedName:'', age:'', sex:'', village:'', phone:'',
+          ref:`${s.phc} · specimen ${s.id}`, source:'ledger',
+        });
+      }
+    }
+    for (const p of S.patients || []) {
+      if (!p?.code) continue;
+      const prev = map.get(p.code) || {};
+      map.set(p.code, {
+        ...prev,
+        code: p.code,
+        name: p.name || prev.name || '',
+        maskedName: p.maskedName || prev.maskedName || '',
+        age: p.age || prev.age || '', sex: p.sex || prev.sex || '',
+        dob: p.dob || prev.dob || '', village: p.village || prev.village || '',
+        phone: p.phone || prev.phone || '', familyOrAshaPhone: p.familyOrAshaPhone || '',
+        bloodGroup: p.bloodGroup || 'Unknown', abhaId: p.abhaId || '',
+        facility: p.facility || prev.facility || '', createdAt: p.createdAt || prev.createdAt,
+        updatedAt: p.updatedAt || prev.updatedAt, lastUsedAt: p.lastUsedAt,
+        piiStored: p.piiStored, syncState: p.syncState,
+        ref: prev.ref || `${p.facility || 'PHC'} · ${p.piiStored ? 'PII encrypted' : 'queued locally'}`,
+        source: 'registry',
+      });
+    }
+    return Array.from(map.values());
+  }, [state.specimens, S.patients]);
+  const patientMatches = useMemo(() => {
+    const q = patientQuery.trim().toLowerCase();
+    if (!q) return knownPatients.slice(0, 8);
+    const qDigits = q.replace(/\D/g, '');
+    return knownPatients.filter(p => {
+      const nm = String((canSeeFullName ? p.name : p.maskedName) || '').toLowerCase();
+      return p.code.toLowerCase().includes(q)
+        || nm.includes(q)
+        || String(p.village || '').toLowerCase().includes(q)
+        || (qDigits.length > 0 && last4(p.phone).includes(qDigits.slice(-4)))
+        || String(p.ref || '').toLowerCase().includes(q);
+    }).slice(0, 8);
+  }, [knownPatients, patientQuery, canSeeFullName]);
+  const selectedPatient = knownPatients.find(p => p.code === cForm.patCode);
+  const pendingRecollection = useMemo(() => {
+    if (!selectedPatient) return null;
+    const ordered = new Set(state.ledger.filter(e => e.type === 'RECOLLECTION_ORDERED').map(e => e.specimenId));
+    return state.specimens.find(s => s.patCode === selectedPatient.code
+      && (s.status === 'REJECTED' || ordered.has(s.id))) || null;
+  }, [selectedPatient, state.specimens, state.ledger]);
+  const duplicatePatient = useMemo(
+    () => D.findSoftDuplicate(S.patients || [], { name: npForm.name, phone: npForm.phone }),
+    [S.patients, npForm.name, npForm.phone],
+  );
+
+  const choosePatient = (p) => {
+    if (!p) return;
+    setCForm(f => ({ ...f, patCode: p.code, recollectionOf:'' }));
+    S.touchPatient?.(p.code);
+    setPatientQuery('');
+    setComboOpen(false);
+    setComboIndex(0);
+    setPatientTab('existing');
+  };
+  const changePatient = () => {
+    setCForm(f => ({ ...f, patCode:'', recollectionOf:'' }));
+    setPatientQuery('');
+    setPatientTab('existing');
+    setComboOpen(true);
+    setTimeout(() => patientInputRef.current?.focus(), 0);
+  };
+  const submitNewPatient = async (e) => {
+    e?.preventDefault?.();
+    if (e?.stopPropagation) e.stopPropagation();
+    const name = npForm.name.trim().replace(/\s+/g, ' ');
+    const abha = npForm.abhaId.replace(/\D/g, '');
+    if (!name) { S.setMsg({ kind:'err', text:'Enter the patient full name.' }); return; }
+    if (name.length > 100) { S.setMsg({ kind:'err', text:'Patient name must be 100 characters or fewer.' }); return; }
+    if (!npForm.age && !npForm.dob) { S.setMsg({ kind:'err', text:'Enter age (years) or date of birth.' }); return; }
+    if (npForm.age && (!Number.isFinite(Number(npForm.age)) || Number(npForm.age) < 0 || Number(npForm.age) > 120)) {
+      S.setMsg({ kind:'err', text:'Age must be between 0 and 120 years.' }); return;
+    }
+    if (!npForm.sex) { S.setMsg({ kind:'err', text:'Select sex.' }); return; }
+    if (!npForm.phone.trim()) { S.setMsg({ kind:'err', text:'Enter the mobile number (family / ASHA phones are allowed to repeat).' }); return; }
+    if (!npForm.village.trim()) { S.setMsg({ kind:'err', text:'Enter village / ward.' }); return; }
+    if (abha && abha.length !== 14) { S.setMsg({ kind:'err', text:'ABHA ID must be 14 digits when provided (optional).' }); return; }
+    if (!npForm.consent) { S.setMsg({ kind:'err', text:'Record patient consent before creating the PAT token.' }); return; }
+    const rec = await S.createPatient({
+      name, age:npForm.age, dob:npForm.dob, sex:npForm.sex, phone:npForm.phone,
+      familyOrAshaPhone: npForm.useFamilyPhone ? npForm.familyPhone : '',
+      village:npForm.village, bloodGroup:npForm.bloodGroup || 'Unknown', abhaId:abha, consent:npForm.consent,
+    });
+    if (!rec) return;
+    choosePatient(rec);
+    setNpForm(emptyPatientForm());
+  };
+
+  const openPhcFlow = () => { if (state.role !== 'collector' || !S.auth?.token) S.demoLogin('collector'); setTab('collect'); };
+  const openLabFlow = () => {
+    if (state.role !== 'labtech' || !S.auth?.token) S.demoLogin('labtech');
+    const next = ['RECEIVED','QC_ACCEPTED','RESULT_LOCKED','WITH_COURIER','REJECTED']
+      .map(st => state.specimens.find(s => s.status === st)).find(Boolean) || state.specimens[0];
+    if (next) setSelectedId(next.id);
+    setTab('specimens');
+  };
+  const openPathologistFlow = () => {
+    if (state.role !== 'pathologist' || !S.auth?.token) S.demoLogin('pathologist');
+    const next = state.specimens.find(s => s.status === 'RESULT_LOCKED')
+      || state.specimens.find(s => s.status === 'QC_ACCEPTED')
+      || state.specimens[0];
+    if (next) setSelectedId(next.id);
+    setTab('specimens');
+  };
+  const openPatientFlow = () => { setPvOut(null); setTab('verify'); };
+  const pvRecollection = pvOut?.found && !pvOut.authorised && pvOut.specimen?.id
+    ? state.specimens.find(s => s.recollectionOf === pvOut.specimen.id) : null;
+  const showOversightTab = ['supervisor','auditor'].includes(state.role) || showOps;
+  const tabs = [
+    ['specimens','Specimens & custody'],
+    ...(showOversightTab ? [['oversight','Oversight: exceptions & SLA']] : []),
+    ['ledger','Hash ledger'],
+    ['verify','Patient verification'],
+  ];
 
   const act = (fn) => { try { fn(); } catch { /* message already shown */ } };
 
@@ -51,32 +221,21 @@ export default function Dashboard({ goHome }) {
     <div>
       <header className="site-header"><div className="inner">
         <button className="brand" style={{background:'none',border:'none',padding:0}} onClick={goHome}><Logo/> sample_setu</button>
-        <span className="pill" style={{textTransform:'none',letterSpacing:0}}>Live Demo · Offline-first custody</span>
+        <span className="pill" style={{textTransform:'none',letterSpacing:0}}>Rural India · PHC → External Lab → Patient</span>
         <button className="btn btn-outline btn-sm" style={{marginLeft:'auto'}} onClick={goHome}>← Back to site</button>
       </div></header>
 
       <main className="dash">
         <div className="dash-top">
-          <div>
-            <div className="small muted" style={{fontWeight:700}}>AUTHENTICATED ACCOUNT — 1-click demo sign-in (real /api/auth/login when the API is up; offline fallback otherwise)</div>
-            <div className="role-switch" style={{marginTop:6}}>
-              {Object.entries(D.ROLES).map(([k,v]) => (
-                <button key={k} className={`role-btn${state.role===k?' active':''}`} data-testid={`demo-login-${k}`} onClick={() => S.demoLogin(k)}>{v.label}<span className={`tier-badge tier-${ROLE_TIERS[k].toLowerCase()}`}>{ROLE_TIERS[k]}</span></button>
-              ))}
+          <div className="signed-in-bar" data-testid="signed-in-bar">
+            <div className="signed-in-who">
+              <span className="small muted">Signed in</span>
+              <strong>{authUser?.email || D.ROLES[state.role].actor}</strong>
+              <span className="small muted">{roleLabel} · {facility}</span>
             </div>
-            <div className="small muted" style={{marginTop:5}}>
-              Signed in as <strong>{D.ROLES[state.role].actor}</strong> · {D.ROLES[state.role].home}
-              {S.auth?.user && <> · <strong>{S.auth.user.email}</strong> · {S.auth.user.role} @ {S.auth.user.facility_id} · device <span className="hash-mono">{S.auth.deviceId}</span>{S.auth.offline ? ' (offline demo session)' : ' (provisioned)'}{' '}
-              <button className="btn btn-outline btn-sm" data-testid="sign-out-btn" onClick={() => S.signOut()}>Sign out</button></>}
-              {' '}<button className="btn btn-outline btn-sm" data-testid="email-login-btn" onClick={() => setShowLogin(s => !s)}>Email sign-in</button>
-            </div>
-            {showLogin && (
-              <form className="inline-form" style={{marginTop:8}} onSubmit={async e => { e.preventDefault(); if (await S.loginWith(loginForm.email, loginForm.password)) setShowLogin(false); }}>
-                <label className="field"><span>Email</span><input data-testid="login-email" type="email" value={loginForm.email} onChange={e => setLoginForm({ ...loginForm, email: e.target.value })} required /></label>
-                <label className="field"><span>Password</span><input data-testid="login-password" type="password" value={loginForm.password} onChange={e => setLoginForm({ ...loginForm, password: e.target.value })} required /></label>
-                <button className="btn btn-teal" type="submit">Sign in</button>
-              </form>
-            )}
+            <span className="device-badge" data-testid="device-bound-badge">🔒 Device Bound · <span className="hash-mono">{S.auth?.deviceId || 'local-demo'}</span></span>
+            {S.auth?.offline && <span className="status COLLECTED">Offline demo session</span>}
+            <button className="btn btn-outline btn-sm" data-testid="sign-out-btn" onClick={() => S.signOut()}>Sign Out</button>
           </div>
           <div style={{marginLeft:'auto',display:'flex',gap:10,flexWrap:'wrap'}}>
             <button className="online-toggle" onClick={() => S.setOnline(!state.online)} title="Simulate losing/gaining connectivity">
@@ -96,28 +255,213 @@ export default function Dashboard({ goHome }) {
 
         <JudgeGuide S={S} setTab={setTab} selectSpecimen={(id) => { setSelectedId(id); }} />
 
+        <div className="dash-flows" data-testid="primary-flows">
+          <div className={`flow-card${tab==='collect' ? ' active' : ''}`}>
+            <span className="flow-num">1</span>
+            <div className="flow-copy">
+              <strong>PHC Collect &amp; Dispatch</strong>
+              <span className="small muted">Register specimen · pre-seal volume &amp; cold-pack check · <span className="hash-mono">BC-xxxx</span> barcode + offline QR/TOTP</span>
+              <div className="flow-actions"><button className="btn btn-teal btn-sm" data-testid="flow-phc" onClick={openPhcFlow}>Start collection →</button></div>
+            </div>
+          </div>
+          <div className={`flow-card${tab==='specimens' && ['labtech','pathologist'].includes(state.role) ? ' active' : ''}`}>
+            <span className="flow-num">2</span>
+            <div className="flow-copy">
+              <strong>Lab Receive, QC &amp; Authorise</strong>
+              <span className="small muted">Offline handoff verify · 2–8°C arrival check · Accept vs Reject hard-lock · Pathologist 2FA · Recollection</span>
+              <div className="flow-actions">
+                <button className="btn btn-teal btn-sm" data-testid="flow-lab" onClick={openLabFlow}>Open lab workflow →</button>
+                <button className="btn btn-outline btn-sm" data-testid="flow-pathologist" onClick={openPathologistFlow}>Pathologist 2FA →</button>
+              </div>
+            </div>
+          </div>
+          <div className={`flow-card${tab==='verify' ? ' active' : ''}`}>
+            <span className="flow-num">3</span>
+            <div className="flow-copy">
+              <strong>Track My Sample (Patient)</strong>
+              <span className="small muted">Public <span className="hash-mono">BC-xxxx</span> + <span className="hash-mono">PAT-xxxx</span> lookup — valid report or active recollection status, no login needed.</span>
+              <div className="flow-actions"><button className="btn btn-teal btn-sm" data-testid="flow-patient" onClick={openPatientFlow}>Track sample →</button></div>
+            </div>
+          </div>
+        </div>
+
         <div className="stats">{stats.map(([l,n]) => <div className="stat" key={l}><div className="n">{n}</div><div className="l">{l}</div></div>)}</div>
 
         <div className="tabs">
-          {[['collect','＋ Collect specimen'],['specimens','Specimens & custody'],['oversight','Oversight: exceptions & SLA'],['ledger','Hash ledger'],['verify','Patient verification']].map(([k,l]) => (
+          {tabs.map(([k,l]) => (
             <button key={k} className={`tab${tab===k?' active':''}`} onClick={() => setTab(k)}>{l}</button>
           ))}
           <button className={`tab${showOps?' active':''}`} data-testid="ops-toggle" aria-expanded={showOps}
             style={{marginLeft:'auto'}} title="Technical judge view: server alerts, notification outbox, SLA sweep"
-            onClick={() => { const next = !showOps; setShowOps(next); if (next) setTab('oversight'); }}>
+            onClick={() => { const next = !showOps; setShowOps(next); if (next) setTab('oversight'); else if (tab === 'oversight' && !['supervisor','auditor'].includes(state.role)) setTab('specimens'); }}>
             ⚙ Advanced / Ops {showOps ? '▲' : '▼'}
           </button>
         </div>
 
         {tab === 'collect' && (
           <div className="grid2">
-            <form className="panel" onSubmit={e => { e.preventDefault(); act(() => { const out = S.collect(cForm); setSelectedId(out.specimen.id); setTab('specimens'); }); }}>
+            <div>
+            <form className="panel" onSubmit={e => {
+              e.preventDefault();
+              if (!cForm.patCode) { S.setMsg({ kind:'err', text:'Select an existing patient or register a new patient before registering the specimen.' }); return; }
+              act(() => {
+                const out = S.collect({ ...cForm, recollectionOf: cForm.recollectionOf || undefined });
+                const pat = (S.patients || []).find(p => p.code === out.specimen.patCode);
+                setHandout({
+                  pid: out.specimen.patCode, barcode: out.specimen.id,
+                  name: pat?.name || '', testType: out.specimen.testType, phc: out.specimen.phc,
+                });
+                setSelectedId(out.specimen.id);
+                setTab('specimens');
+              });
+            }}>
               <h3>Register a specimen (PHC Collector)</h3>
-              <p className="small">Generates the permanent 1D barcode, records packing temperature, and writes the first hash-chained event. No patient names — pseudonymised code only.</p>
-              <label className="field"><span>Patient code (e.g. PAT-2407)</span>
-                <input value={cForm.patCode} onChange={e=>setCForm({...cForm,patCode:e.target.value})} required/></label>
-              <label className="field"><span>Test type</span>
-                <select value={cForm.testType} onChange={e=>setCForm({...cForm,testType:e.target.value})}>{D.TEST_TYPES.map(t=><option key={t}>{t}</option>)}</select></label>
+              <p className="small">Pick an existing pseudonym or register a first-time patient. The tube label carries only <span className="hash-mono">PAT-XXX-XXXXX</span>; identity stays in the encrypted PHC record. Packing temperature is written into the first hash-chained event.</p>
+              <div className="field patient-field">
+                <span>Patient — pseudonymised <span className="hash-mono">PAT-…</span></span>
+                <div className="patient-tabs" role="tablist" aria-label="Patient selection">
+                  <button type="button" role="tab" id="patient-tab-existing" aria-selected={patientTab==='existing'}
+                    aria-controls="patient-panel-existing" data-testid="patient-tab-existing"
+                    className={`patient-tab${patientTab==='existing' ? ' active' : ''}`}
+                    onClick={() => { setPatientTab('existing'); setComboOpen(true); }}>
+                    Existing patient
+                  </button>
+                  <button type="button" role="tab" id="patient-tab-new" aria-selected={patientTab==='new'}
+                    aria-controls="patient-panel-new" data-testid="patient-tab-new"
+                    className={`patient-tab${patientTab==='new' ? ' active' : ''}`}
+                    onClick={() => setPatientTab('new')}>
+                    + New patient
+                  </button>
+                </div>
+
+                {patientTab === 'existing' && (
+                  <div id="patient-panel-existing" role="tabpanel" aria-labelledby="patient-tab-existing" className="patient-pane">
+                    <div className="patient-picker-row">
+                      <div className="combobox-wrap">
+                        <input ref={patientInputRef} data-testid="patient-search" role="combobox"
+                          aria-expanded={comboOpen} aria-controls="patient-listbox" aria-autocomplete="list"
+                          aria-activedescendant={comboOpen && patientMatches[comboIndex] ? `patient-option-${comboIndex}` : undefined}
+                          value={patientQuery}
+                          onChange={e => { setPatientQuery(e.target.value); setComboOpen(true); setComboIndex(0); }}
+                          onFocus={() => setComboOpen(true)}
+                          onBlur={() => setTimeout(() => setComboOpen(false), 180)}
+                          onKeyDown={e => {
+                            if (e.key === 'ArrowDown') { e.preventDefault(); setComboOpen(true); setComboIndex(i => Math.min(Math.max(0, patientMatches.length - 1), (comboOpen ? i + 1 : 0))); }
+                            else if (e.key === 'ArrowUp') { e.preventDefault(); setComboOpen(true); setComboIndex(i => Math.max(0, i - 1)); }
+                            else if (e.key === 'Enter' && comboOpen && patientMatches[comboIndex]) { e.preventDefault(); choosePatient(patientMatches[comboIndex]); }
+                            else if (e.key === 'Escape') { setComboOpen(false); }
+                          }}
+                          placeholder="Search by name, PAT code, village, or last 4 phone digits…" />
+                        <span className="combobox-caret" aria-hidden="true">▾</span>
+                      </div>
+                      <button type="button" className="btn btn-outline btn-sm" data-testid="new-patient-btn" onClick={() => { setPatientTab('new'); setComboOpen(false); }}>+ New Patient</button>
+                    </div>
+                    {comboOpen && (
+                      <ul className="patient-options" data-testid="patient-options" id="patient-listbox" role="listbox" aria-label="Matching patients">
+                        {patientMatches.length ? patientMatches.map((p, idx) => {
+                          const full = canSeeFullName ? (p.name || '') : '';
+                          const shown = full || p.maskedName || 'Pseudonymised ledger record';
+                          return (
+                            <li key={p.code} id={`patient-option-${idx}`} role="option"
+                              aria-selected={comboIndex === idx} className={`patient-option${cForm.patCode===p.code ? ' selected' : ''}${comboIndex===idx ? ' active' : ''}`}
+                              onMouseDown={e => { e.preventDefault(); choosePatient(p); }}
+                              onMouseEnter={() => setComboIndex(idx)}>
+                              <span className="patient-option-main">
+                                <span className="patient-option-name">{shown}</span>
+                                <span className="patient-option-meta">{p.source === 'registry' || p.age || p.sex || p.village ? patientMeta(p) : p.ref}</span>
+                              </span>
+                              <span className="pid-badge">{p.code}</span>
+                            </li>
+                          );
+                        }) : <li className="patient-option-empty">No match — use <strong>+ New Patient</strong> for a first-time registration.</li>}
+                      </ul>
+                    )}
+                    {selectedPatient
+                      ? <div className="patient-selected-card" data-testid="patient-selected">
+                          <div className="patient-selected-main">
+                            <div className="patient-selected-name">{canSeeFullName ? (selectedPatient.name || selectedPatient.maskedName || 'Pseudonymised ledger record') : (selectedPatient.maskedName || 'Pseudonymised ledger record')}</div>
+                            <div className="patient-selected-meta">
+                              <span className="pid-badge">{selectedPatient.code}</span>
+                              <span>{selectedPatient.source === 'registry' || selectedPatient.age || selectedPatient.sex || selectedPatient.village ? patientMeta(selectedPatient) : selectedPatient.ref}</span>
+                            </div>
+                          </div>
+                          <button type="button" className="btn btn-outline btn-sm" data-testid="change-patient-btn" onClick={changePatient}>Change</button>
+                        </div>
+                      : <div className="small muted" style={{marginTop:6}}>No patient selected — search above or register a first-time patient.</div>}
+                    {pendingRecollection && (
+                      <div className="banner recollection-banner" data-testid="pending-recollection-banner">
+                        <span>Pending recollection for <strong className="hash-mono">{pendingRecollection.id}</strong> — link this new sample?</span>
+                        <button type="button" className="btn btn-outline btn-sm" data-testid="link-recollection-btn"
+                          onClick={() => setCForm(f => ({ ...f, recollectionOf: pendingRecollection.id }))}>
+                          {cForm.recollectionOf === pendingRecollection.id ? '✓ Linked to new sample' : 'Link this new sample'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {patientTab === 'new' && (
+                  <div id="patient-panel-new" role="tabpanel" aria-labelledby="patient-tab-new" className="patient-pane new-patient-inline" data-testid="new-patient-panel"
+                    onKeyDown={e => { if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopPropagation(); submitNewPatient(); } }}>
+                    <p className="small muted">Full PII is encrypted at rest with AES-256-GCM. Mobile numbers are not unique — families and ASHA workers often share one phone. The tube label only ever carries the pseudonym.</p>
+                    <div className="intake-grid">
+                      <label className="field"><span>Full Name <em className="req">*</em></span>
+                        <input data-testid="new-patient-name" maxLength={100} value={npForm.name}
+                          onChange={e => setNpForm({ ...npForm, name:e.target.value })}
+                          placeholder="e.g. Sunita Devi (spaces / initials allowed, up to 100 chars)" required /></label>
+                      <label className="field"><span>Age (years) <em className="req">*</em></span>
+                        <input data-testid="new-patient-age" type="number" min="0" max="120" value={npForm.age}
+                          onChange={e => setNpForm({ ...npForm, age:e.target.value })} placeholder="e.g. 34" required /></label>
+                      <label className="field"><span>Date of birth (optional)</span>
+                        <input data-testid="new-patient-dob" type="date" value={npForm.dob}
+                          onChange={e => setNpForm({ ...npForm, dob:e.target.value })} /></label>
+                      <label className="field"><span>Sex <em className="req">*</em></span>
+                        <select data-testid="new-patient-sex" value={npForm.sex} onChange={e => setNpForm({ ...npForm, sex:e.target.value })} required>
+                          <option value="">Select…</option><option>F</option><option>M</option><option>Other</option>
+                        </select></label>
+                      <label className="field"><span>Mobile Number <em className="req">*</em> <span className="small muted">(may repeat)</span></span>
+                        <input data-testid="new-patient-phone" inputMode="tel" value={npForm.phone}
+                          onChange={e => setNpForm({ ...npForm, phone:e.target.value })} placeholder="+91…" required /></label>
+                      <label className="field"><span>Village / Ward <em className="req">*</em></span>
+                        <input data-testid="new-patient-village" value={npForm.village}
+                          onChange={e => setNpForm({ ...npForm, village:e.target.value })} placeholder="e.g. Kusumpur" required /></label>
+                      <label className="field"><span>Blood Group <span className="small muted">(optional, defaults to Unknown)</span></span>
+                        <select data-testid="new-patient-blood" value={npForm.bloodGroup} onChange={e => setNpForm({ ...npForm, bloodGroup:e.target.value })}>
+                          {BLOOD_GROUPS.map(b => <option key={b}>{b}</option>)}
+                        </select></label>
+                      <label className="field"><span>ABHA ID <span className="small muted">(optional, 14 digits)</span></span>
+                        <input data-testid="new-patient-abha" inputMode="numeric" maxLength={14} value={npForm.abhaId}
+                          onChange={e => setNpForm({ ...npForm, abhaId:e.target.value.replace(/\D/g, '').slice(0, 14) })} placeholder="12345678901234" /></label>
+                    </div>
+                    <label className="checkrow"><input data-testid="new-patient-family-phone-toggle" type="checkbox" checked={npForm.useFamilyPhone}
+                      onChange={e => setNpForm({ ...npForm, useFamilyPhone:e.target.checked })} />
+                      <span>This mobile is a <strong>Family / ASHA phone</strong> shared by more than one patient.</span></label>
+                    {npForm.useFamilyPhone && (
+                      <label className="field"><span>Family / ASHA Phone (optional)</span>
+                        <input data-testid="new-patient-family-phone" inputMode="tel" value={npForm.familyPhone}
+                          onChange={e => setNpForm({ ...npForm, familyPhone:e.target.value })} placeholder="+91…" /></label>
+                    )}
+                    {duplicatePatient && (
+                      <div className="banner duplicate-warning" data-testid="duplicate-warning">
+                        <span>Possible existing patient: <strong>{canSeeFullName ? (duplicatePatient.name || duplicatePatient.maskedName) : duplicatePatient.maskedName}</strong> ({duplicatePatient.code}, {patientMeta(duplicatePatient)}). Use existing instead?</span>
+                        <button type="button" className="btn btn-outline btn-sm" data-testid="use-existing-btn"
+                          onClick={() => { choosePatient(duplicatePatient); setNpForm(emptyPatientForm()); }}>Use existing patient</button>
+                      </div>
+                    )}
+                    <label className="checkrow"><input data-testid="new-patient-consent" type="checkbox" checked={npForm.consent}
+                      onChange={e => setNpForm({ ...npForm, consent:e.target.checked })} />
+                      <span>Patient consent recorded for diagnostic use and DPDP-compliant encrypted storage.</span></label>
+                    <div style={{display:'flex',gap:10,flexWrap:'wrap'}}>
+                      <button className="btn btn-teal" type="button" data-testid="create-patient-btn" onClick={submitNewPatient}>Create patient &amp; select</button>
+                      <button className="btn btn-outline" type="button" onClick={() => { setPatientTab('existing'); setNpForm(emptyPatientForm()); }}>Cancel</button>
+                    </div>
+                  </div>
+                )}
+              </div>
+              <label className="field"><span>Test Type</span>
+                <select data-testid="test-type-select" value={cForm.testType} onChange={e=>setCForm({...cForm,testType:e.target.value})}>
+                  {D.TEST_TYPES.map(t=><option key={t} value={t}>{D.TEST_TYPE_LABELS?.[t] || t} — {t}</option>)}
+                </select></label>
               <label className="field"><span>Collecting facility</span>
                 <select value={cForm.phc} onChange={e=>setCForm({...cForm,phc:e.target.value})}>{D.PHCS.map(t=><option key={t}>{t}</option>)}</select></label>
               <label className="field"><span>Collected volume (mL) — {cForm.testType} requires ≥ {D.MIN_VOLUME_ML[cForm.testType]} mL</span>
@@ -132,8 +476,9 @@ export default function Dashboard({ goHome }) {
               <label className="checkrow"><input type="checkbox" checked={cForm.coldPackOk} onChange={e=>setCForm({...cForm,coldPackOk:e.target.checked})}/>
                 <span>Pre-seal check 2/2: conditioned cold packs / cold box ready (2–8°C maintained in transit).</span></label>
               <button className="btn btn-teal" type="submit">Generate barcode &amp; register</button>
-              {state.role !== 'collector' && <p className="small" style={{marginTop:10}}>Note: you are acting as <strong>{D.ROLES[state.role].label}</strong> — registration will be refused (and logged as a blocked attempt pattern). Switch role above.</p>}
+              {state.role !== 'collector' && <p className="small" style={{marginTop:10}}>Note: you are acting as <strong>{D.ROLES[state.role].label}</strong> — registration will be refused. Switch to the PHC Nurse demo role from <strong>Demo Mode</strong> below.</p>}
             </form>
+            </div>
             <div className="panel">
               <h3>What the courier will scan</h3>
               <p className="small">Each registered specimen gets a label like this. The QR payload carries the specimen ID, patient code, test and current chain head — checkable at any desk, online or not.</p>
@@ -211,8 +556,8 @@ export default function Dashboard({ goHome }) {
               if (remote && !remote.notFound) setPvOut({ found: true, authorised: remote.released, specimen: local.specimen || { id: remote.specimen_id }, reason: remote.message, report: remote.report });
               else setPvOut(local);
             }}>
-              <h3>Patient / PHC report verification</h3>
-              <p className="small">Anti-ghost-report check: a result is shown <strong>only</strong> if the specimen completed the full custody chain and was authorised by the pathologist. Try <span className="hash-mono">BC-00408 / PAT-2214</span> (authorised) vs <span className="hash-mono">BC-00409 / PAT-1987</span> (still in transit).</p>
+              <h3>Track My Sample — patient / PHC report verification</h3>
+              <p className="small">Public anti-ghost-report check: a result is shown <strong>only</strong> if the specimen completed the full custody chain and was authorised by the pathologist. Try <span className="hash-mono">BC-00408 / PAT-2214</span> (authorised), <span className="hash-mono">BC-00409 / PAT-1987</span> (still in transit), or <span className="hash-mono">BC-00411 / PAT-1755</span> (excursion → recollection).</p>
               <label className="field"><span>Specimen barcode ID</span><input value={pv.id} onChange={e=>setPv({...pv,id:e.target.value})} required/></label>
               <label className="field"><span>Patient code on the token</span><input value={pv.code} onChange={e=>setPv({...pv,code:e.target.value})} required/></label>
               <button className="btn btn-teal" type="submit">Verify report</button>
@@ -221,7 +566,13 @@ export default function Dashboard({ goHome }) {
               <h3>Verification result</h3>
               {!pvOut && <p className="muted">Enter a barcode + patient code to verify.</p>}
               {pvOut && !pvOut.found && <div className="msg err">{pvOut.reason}</div>}
-              {pvOut && pvOut.found && !pvOut.authorised && <div className="msg info"><strong>No authorised report exists.</strong> {pvOut.reason}<br/><span className="small">Any paper/SMS claiming otherwise for this barcode is not backed by the ledger.</span></div>}
+              {pvOut && pvOut.found && !pvOut.authorised && <div className="msg info">
+                <strong>No authorised report exists.</strong> {pvOut.reason}<br/>
+                <span className="small">Any paper/SMS claiming otherwise for this barcode is not backed by the ledger.</span>
+                {pvRecollection && <div data-testid="recollection-status" style={{marginTop:8}}>
+                  <strong>Active recollection:</strong> new tube <span className="hash-mono">{pvRecollection.id}</span> · {pvRecollection.status.replace(/_/g,' ')} · linked to {pvOut.specimen.id}. The PHC must confirm the pre-seal check before dispatch; this old barcode can never produce a report.
+                </div>}
+              </div>}
               {pvOut && pvOut.authorised && <div>
                 <div className="msg ok">✓ Authorised report found for {pvOut.specimen.id}.</div>
                 <p><strong>{pvOut.specimen.testType}</strong> · {pvOut.specimen.phc}</p>
@@ -232,6 +583,8 @@ export default function Dashboard({ goHome }) {
           </div>
         )}
         <PrintLabelModal spec={printSpec} onClose={() => setPrintSpec(null)} />
+        <PatientHandoutSlip handout={handout} onClose={() => setHandout(null)} />
+        <DemoDrawer />
       </main>
     </div>
   );
@@ -527,6 +880,35 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
         {events.map(ev => <li key={ev.seq}><span className="ev">{ev.type.replace(/_/g,' ')}</span> — {ev.payload}
           <div className="meta">{fmt(ev.ts)} · {ev.actor} ({D.ROLES[ev.role]?.label}) · seq {ev.seq} · <span className="hash-mono">{shortHash(ev.hash,8)}</span> · {ev.sync}</div></li>)}
       </ul>
+    </div>
+  );
+}
+
+function PatientHandoutSlip({ handout, onClose }) {
+  const [copied, setCopied] = useState(false);
+  if (!handout) return null;
+  const text = `sample_setu · Track My Sample\nPID: ${handout.pid}\nBarcode: ${handout.barcode}\nOpen Track My Sample and enter both codes — no password needed.`;
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 2000); }
+    catch { setCopied('failed'); setTimeout(() => setCopied(false), 2000); }
+  };
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Patient handout slip">
+      <div className="modal-card handout-card" id="handout-slip" data-testid="handout-slip">
+        <div className="print-head">sample_setu · Patient Handout Slip</div>
+        {handout.name && <div className="handout-name">{handout.name}</div>}
+        <div className="handout-row"><span>PID</span><strong className="hash-mono" data-testid="handout-pid">{handout.pid}</strong></div>
+        <div className="handout-row"><span>Barcode</span><strong className="hash-mono" data-testid="handout-barcode">{handout.barcode}</strong></div>
+        <div className="handout-barcode"><RealBarcode text={handout.barcode} height={48}/></div>
+        <div className="handout-row"><span>Test Type</span><strong>{handout.testType}</strong></div>
+        <div className="handout-row"><span>Facility</span><strong>{handout.phc}</strong></div>
+        <p className="small muted">Keep this slip. On the public <strong>Track My Sample</strong> screen enter the PID and barcode to see status or the authorised report — no password, no phone app, and never a report for a rejected tube.</p>
+        <div style={{display:'flex',gap:10,flexWrap:'wrap'}}>
+          <button className="btn btn-teal btn-sm" type="button" data-testid="handout-copy" onClick={copy}>{copied === true ? '✓ Copied' : copied === 'failed' ? 'Copy failed' : '⧉ Copy slip'}</button>
+          <button className="btn btn-outline btn-sm" type="button" data-testid="handout-print" onClick={() => window.print()}>🖨 Print slip</button>
+          <button className="btn btn-outline btn-sm" type="button" data-testid="handout-close" onClick={onClose}>Close</button>
+        </div>
+      </div>
     </div>
   );
 }

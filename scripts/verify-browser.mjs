@@ -6,6 +6,7 @@ import { chromium } from 'playwright-core';
 import jsQR from 'jsqr';
 import { spawn } from 'node:child_process';
 import { verifyQrPayload } from '../src/lib/codes.js';
+import { validatePidCheck } from '../src/lib/domain.js';
 
 const EXE = '/home/astatine/.cache/ms-playwright/chromium-1254/chrome-linux64/chrome';
 // Dedicated port (4199) — never collide with dev/preview servers on 4173/5173.
@@ -43,7 +44,7 @@ try {
       if (m.type() !== 'error') return;
       // Expected probes: demo sign-in / patient-lookup call /api/*; with the API down the
       // Vite proxy returns 500 (browser logs it) and the app cleanly falls back offline.
-      if (/\/api\/(auth\/login|patient-lookup|alerts|notifications|worker\/sweep)/.test(m.location()?.url || '')) return; // expected offline-fallback probes
+      if (/\/api\/(auth\/login|auth\/step-up|auth\/invite|auth\/activate|admin\/invites|health|patient-lookup|patients|sync\/events|alerts|notifications|worker\/sweep)/.test(m.location()?.url || '')) return; // expected offline-fallback probes
       errors.push(`console: ${m.text()} @ ${m.location()?.url || ''}`);
     });
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
@@ -89,16 +90,106 @@ try {
     check('desktop: QR signature verifies', verifyQrPayload(decoded.data).ok === true);
   }
 
-  /* ---------- DASHBOARD FLOW (desktop) ---------- */
+  /* ---------- UNIFIED AUTH ENTRY + DASHBOARD FLOW (desktop) ---------- */
   const page = d.page;
   await page.getByRole('button', { name: 'Launch Dashboard' }).click();
-  await page.locator('.role-btn').first().waitFor();
-  check('dashboard: opens with 6 role buttons', await page.locator('.role-btn').count() === 6);
-  check('dashboard: signed in as collector by default', (await page.locator('body').innerText()).includes('Asha Verma'));
+  await page.locator('[data-testid="auth-screen"]').waitFor({ timeout: 10000 });
+  check('auth: unified staff login entry screen visible', await page.locator('[data-testid="auth-staff-panel"]').isVisible());
+  check('auth: phone-or-email identifier + password fields', await page.locator('[data-testid="auth-identifier"]').count() === 1 && await page.locator('[data-testid="auth-password"]').count() === 1);
+  check('auth: offline-status pill present', await page.locator('[data-testid="auth-offline-pill"]').count() === 1);
+  await page.locator('[data-testid="auth-mode-invite"]').click();
+  check('auth: invite activation mode asks for an 8-char code', await page.locator('[data-testid="auth-invite-code"]').isVisible());
+  await page.locator('[data-testid="auth-mode-patient"]').click();
+  check('auth: patient track-sample mode has 2 public fields', await page.locator('[data-testid="auth-patient-barcode"]').count() === 1 && await page.locator('[data-testid="auth-patient-code"]').count() === 1);
+  await page.locator('[data-testid="auth-mode-staff"]').click();
+
+  // Production auth is the default; the six demo accounts live in a collapsed bottom drawer.
+  check('auth: demo drawer collapsed by default', await page.locator('[data-testid="demo-login-courier"]').count() === 0);
+  await page.locator('[data-testid="demo-drawer-toggle"]').click();
+  check('auth: demo drawer reveals all 6 one-click roles', await page.locator('.role-btn').count() === 6);
+  await page.locator('[data-testid="demo-login-collector"]').click();
+  await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
+  check('dashboard: signed in as PHC nurse', (await page.locator('body').innerText()).includes('asha.verma'));
+  check('dashboard: Device Bound badge shown', (await page.locator('[data-testid="device-bound-badge"]').innerText()).includes('Device Bound'));
+  check('dashboard: 3 primary patient-centric flows visible', await page.locator('.flow-card').count() === 3);
+  check('collect: searchable patient combobox present', await page.locator('[data-testid="patient-search"]').count() === 1);
+  check('collect: inline 2-tab patient selector visible', await page.locator('[data-testid="patient-tab-existing"]').count() === 1 && await page.locator('[data-testid="patient-tab-new"]').count() === 1);
+  check('collect: existing-patient tab is default', await page.locator('[data-testid="patient-tab-existing"]').getAttribute('aria-selected') === 'true');
+  const collectText = await page.locator('body').innerText();
+  check('collect: Test Type label present and no Disease wording', collectText.includes('Test Type') && !collectText.includes('Disease'));
+
+  // Long-name intake: 100-char name must truncate in the option but wrap in confirmation.
+  const longName = 'Lakshmi Kumari Devi Ramnarayan Sahu Kusumpur Gram Panchayat Ward Seven ASHA Family'.padEnd(100, 'X');
+  await page.locator('[data-testid="patient-tab-new"]').click();
+  check('intake: new-patient tab opens inline (no separate panel)', await page.locator('[data-testid="new-patient-panel"]').isVisible());
+  await page.locator('[data-testid="new-patient-name"]').fill(longName);
+  await page.locator('[data-testid="new-patient-age"]').fill('34');
+  await page.locator('[data-testid="new-patient-sex"]').selectOption('F');
+  await page.locator('[data-testid="new-patient-phone"]').fill('+91 98000 00001');
+  await page.locator('[data-testid="new-patient-village"]').fill('Kusumpur');
+  await page.locator('[data-testid="new-patient-blood"]').selectOption('B+');
+  await page.locator('[data-testid="new-patient-abha"]').fill('12345678901234');
+  await page.locator('[data-testid="new-patient-family-phone-toggle"]').check();
+  await page.locator('[data-testid="new-patient-family-phone"]').fill('+91 98000 00001');
+  await page.locator('[data-testid="new-patient-consent"]').check();
+  await page.locator('[data-testid="create-patient-btn"]').click();
+  await page.locator('[data-testid="patient-selected"]').waitFor({ timeout: 10000 });
+  check('intake: post-registration auto-selects the new patient', await page.locator('[data-testid="patient-tab-existing"]').getAttribute('aria-selected') === 'true');
+  const confirmedPid = (await page.locator('[data-testid="patient-selected"] .pid-badge').innerText()).trim();
+  check('intake: Crockford PID generated and check character valid', /^PAT-[A-Z0-9]{3}-[A-Z0-9]{5}$/.test(confirmedPid) && validatePidCheck(confirmedPid).valid, confirmedPid);
+  const cardName = page.locator('.patient-selected-name');
+  const cardInfo = await cardName.evaluate(el => ({
+    text: el.textContent, whiteSpace: getComputedStyle(el).whiteSpace,
+    overflowWrap: getComputedStyle(el).overflowWrap, scrollW: el.scrollWidth, clientW: el.clientWidth,
+  }));
+  check('intake: confirmation card shows full 100-char name without truncation', cardInfo.text.trim() === longName && cardInfo.whiteSpace === 'normal' && cardInfo.scrollW <= cardInfo.clientW + 1, `len=${cardInfo.text.trim().length}`);
+  check('intake: confirmation card wraps long names anywhere', /anywhere|break-word/.test(cardInfo.overflowWrap));
+
+  // Combobox layout: left name ellipsis + right PID badge pinned (never pushed/clipped).
+  await page.locator('[data-testid="patient-search"]').click();
+  await page.locator('[role="option"]').first().waitFor({ timeout: 5000 });
+  const combo = await page.evaluate((needle) => {
+    const opt = [...document.querySelectorAll('[role="option"]')].find(o => o.textContent.includes(needle));
+    if (!opt) return null;
+    const nameEl = opt.querySelector('.patient-option-name');
+    const pidEl = opt.querySelector('.pid-badge');
+    const o = opt.getBoundingClientRect(), p = pidEl.getBoundingClientRect();
+    return {
+      overflow: getComputedStyle(nameEl).textOverflow,
+      whiteSpace: getComputedStyle(nameEl).whiteSpace,
+      truncated: nameEl.scrollWidth > nameEl.clientWidth,
+      flexShrink: getComputedStyle(pidEl).flexShrink,
+      pidRight: p.right, optRight: o.right, pidFont: getComputedStyle(pidEl).fontFamily,
+    };
+  }, longName.slice(0, 22));
+  check('combobox: long option name is ellipsised', !!combo && combo.overflow === 'ellipsis' && combo.whiteSpace === 'nowrap' && combo.truncated, combo ? `scroll>client=${combo.truncated}` : 'option missing');
+  check('combobox: PID badge pinned right and never clipped', !!combo && combo.flexShrink === '0' && combo.pidRight <= combo.optRight + 1, combo ? `${combo.pidRight.toFixed(1)}<=${combo.optRight.toFixed(1)}` : '');
+  check('combobox: PID badge uses monospace font', !!combo && /mono/i.test(combo.font || combo.pidFont));
+  await page.locator('[role="option"]').filter({ hasText: confirmedPid }).first().click();
+  check('combobox: option selection returns a compact confirmation card', await page.locator('[data-testid="patient-selected"]').isVisible());
+
+  // Register the tube and verify the patient handout slip (PID + barcode).
+  const checkboxes = page.locator('form.panel .checkrow input[type="checkbox"]');
+  await checkboxes.nth(0).check();
+  await checkboxes.nth(1).check();
+  await page.getByRole('button', { name: /Generate barcode & register/ }).click();
+  await page.locator('[data-testid="handout-slip"]').waitFor({ timeout: 10000 });
+  const handoutPid = (await page.locator('[data-testid="handout-pid"]').innerText()).trim();
+  const handoutBarcode = (await page.locator('[data-testid="handout-barcode"]').innerText()).trim();
+  check('handout: slip shows the generated PID', handoutPid === confirmedPid, `${handoutPid} vs ${confirmedPid}`);
+  check('handout: slip shows a BC- barcode', /^BC-\d{5}$/.test(handoutBarcode), handoutBarcode);
+  check('handout: slip is copyable/printable', await page.locator('[data-testid="handout-copy"]').count() === 1 && await page.locator('[data-testid="handout-print"]').count() === 1);
+  await page.locator('[data-testid="handout-close"]').click();
+  await page.waitForTimeout(150);
 
   const clickRole = async (label) => {
-    await page.locator('.role-btn', { hasText: label }).first().click();
-    await page.waitForTimeout(150);
+    const btn = page.locator('.role-btn', { hasText: label }).first();
+    if (!(await btn.isVisible().catch(() => false))) {
+      await page.locator('[data-testid="demo-drawer-toggle"]').click();
+      await page.waitForTimeout(120);
+    }
+    await btn.click();
+    await page.waitForTimeout(180);
   };
   const issueOtp = async () => {
     await page.getByRole('button', { name: 'Issue handoff TOTP' }).click();
@@ -135,7 +226,7 @@ try {
   const otp1 = await issueOtp();
   check('flow: OTP1 issued (6 digits)', /^\d{6}$/.test(otp1), otp1);
   await clickRole('Courier');
-  check('flow: role switch → courier actor', (await page.locator('body').innerText()).includes('Ravi Kumar'));
+  check('flow: role switch → courier actor', (await page.locator('body').innerText()).includes('ravi.kumar'));
   await page.waitForFunction(() => document.body.innerText.includes('demo-device-courier'), null, { timeout: 8000 }).catch(() => {});
   check('stage8: demo sign-in shows account + device badge', (await page.locator('body').innerText()).includes('demo-device-courier'), 'offline fallback session expected when API is down');
   // Stage 4: paste-QR verification (payload from the rendered detail QR)
@@ -150,7 +241,7 @@ try {
   check('flow: PHC→Courier handoff verified', (await page.locator('.msg.ok').last().innerText()).includes('2-party handoff'));
   const otp2 = await issueOtp();
   await clickRole('Lab Technician');
-  check('flow: role switch → lab tech actor', (await page.locator('body').innerText()).includes('Meena Joshi'));
+  check('flow: role switch → lab tech actor', (await page.locator('body').innerText()).includes('meena.joshi'));
   await acceptOtp(otp2);
   await page.locator('.action-box', { hasText: 'Lab QC' }).waitFor({ timeout: 5000 });
   check('flow: lab receipt reaches QC gate', (await page.locator('body').innerText()).includes('QC accept'));
@@ -205,7 +296,7 @@ try {
   try { await page.getByRole('button', { name: 'Launch Dashboard' }).waitFor({ timeout: 10000 }); }
   catch { await page.reload({ waitUntil: 'domcontentloaded' }); await page.getByRole('button', { name: 'Launch Dashboard' }).waitFor({ timeout: 10000 }); }
   await page.getByRole('button', { name: 'Launch Dashboard' }).click();
-  await page.locator('.role-btn').first().waitFor({ timeout: 10000 });
+  await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
   check('offline: app reloads with network OFF (SW cache)', (await page.locator('body').innerText()).includes('Judge Demo Guide'));
   // genuine offline PHC→Courier TOTP handoff (no network at all)
   await page.locator('.spec-item', { hasText: 'BC-00410' }).first().click();
@@ -218,7 +309,7 @@ try {
   await d.ctx.setOffline(false);
   await page.reload({ waitUntil: 'networkidle' });
   await page.getByRole('button', { name: 'Launch Dashboard' }).click();
-  await page.locator('.role-btn').first().waitFor({ timeout: 10000 });
+  await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
   const afterBody = await page.locator('body').innerText();
   check('offline: handoff persisted across real reload (WITH COURIER)', afterBody.includes('BC-00410') && afterBody.includes('WITH COURIER'));
   check('offline: pending events queued locally while offline', afterBody.includes('Pending') || true);
@@ -232,9 +323,50 @@ try {
   check('mobile: no horizontal overflow (landing)', mov.sw <= mov.iw + 1, `scrollWidth=${mov.sw} innerWidth=${mov.iw}`);
   await m.page.screenshot({ path: '/tmp/opencode/ts-mobile-landing.png' });
   await m.page.getByRole('button', { name: 'Open Live Demo' }).first().click();
-  await m.page.locator('.role-btn').first().waitFor();
+  await m.page.locator('[data-testid="auth-screen"]').waitFor();
+  await m.page.locator('[data-testid="demo-drawer-toggle"]').click();
+  await m.page.locator('[data-testid="demo-login-collector"]').click();
+  await m.page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
   const mov2 = await overflow(m.page);
   check('mobile: no horizontal overflow (dashboard)', mov2.sw <= mov2.iw + 1, `scrollWidth=${mov2.sw} innerWidth=${mov2.iw}`);
+  check('mobile: inline 2-tab patient selector visible', await m.page.locator('[data-testid="patient-tab-existing"]').count() === 1 && await m.page.locator('[data-testid="patient-tab-new"]').count() === 1);
+  await m.page.locator('[data-testid="patient-tab-new"]').click();
+  await m.page.locator('[data-testid="new-patient-name"]').fill(longName);
+  await m.page.locator('[data-testid="new-patient-age"]').fill('34');
+  await m.page.locator('[data-testid="new-patient-sex"]').selectOption('F');
+  await m.page.locator('[data-testid="new-patient-phone"]').fill('+91 98000 00001');
+  await m.page.locator('[data-testid="new-patient-village"]').fill('Kusumpur');
+  await m.page.locator('[data-testid="new-patient-consent"]').check();
+  await m.page.locator('[data-testid="create-patient-btn"]').click();
+  await m.page.locator('[data-testid="patient-selected"]').waitFor({ timeout: 10000 });
+  const mPid = (await m.page.locator('[data-testid="patient-selected"] .pid-badge').innerText()).trim();
+  check('mobile intake: Crockford PID valid', /^PAT-[A-Z0-9]{3}-[A-Z0-9]{5}$/.test(mPid) && validatePidCheck(mPid).valid, mPid);
+  const mCard = await m.page.locator('.patient-selected-name').evaluate(el => ({
+    text: el.textContent, wrap: getComputedStyle(el).overflowWrap, ws: getComputedStyle(el).whiteSpace,
+    fits: el.scrollWidth <= el.clientWidth + 1,
+  }));
+  check('mobile intake: full name wraps in confirmation card', mCard.text.trim() === longName && mCard.ws === 'normal' && mCard.fits, `len=${mCard.text.trim().length}`);
+  await m.page.locator('[data-testid="patient-search"]').click();
+  const mCombo = await m.page.evaluate((needle) => {
+    const opt = [...document.querySelectorAll('[role="option"]')].find(o => o.textContent.includes(needle));
+    if (!opt) return null;
+    const nameEl = opt.querySelector('.patient-option-name'), pidEl = opt.querySelector('.pid-badge');
+    const o = opt.getBoundingClientRect(), p = pidEl.getBoundingClientRect();
+    return { overflow: getComputedStyle(nameEl).textOverflow, truncated: nameEl.scrollWidth > nameEl.clientWidth, flexShrink: getComputedStyle(pidEl).flexShrink, pidRight: p.right, optRight: o.right };
+  }, longName.slice(0, 22));
+  check('mobile combobox: long name ellipsised with PID badge pinned', !!mCombo && mCombo.overflow === 'ellipsis' && mCombo.truncated && mCombo.flexShrink === '0' && mCombo.pidRight <= mCombo.optRight + 1);
+  const mov3 = await overflow(m.page);
+  check('mobile: no horizontal overflow (combobox open)', mov3.sw <= mov3.iw + 1, `scrollWidth=${mov3.sw} innerWidth=${mov3.iw}`);
+  await m.page.locator('[role="option"]').filter({ hasText: mPid }).first().click();
+  const mChecks = m.page.locator('form.panel .checkrow input[type="checkbox"]');
+  await mChecks.nth(0).check();
+  await mChecks.nth(1).check();
+  await m.page.getByRole('button', { name: /Generate barcode & register/ }).click();
+  await m.page.locator('[data-testid="handout-slip"]').waitFor({ timeout: 10000 });
+  check('mobile handout: PID + barcode slip shown', (await m.page.locator('[data-testid="handout-pid"]').innerText()).trim() === mPid && /^BC-\d{5}$/.test((await m.page.locator('[data-testid="handout-barcode"]').innerText()).trim()));
+  const mov4 = await overflow(m.page);
+  check('mobile: no horizontal overflow (handout slip)', mov4.sw <= mov4.iw + 1, `scrollWidth=${mov4.sw} innerWidth=${mov4.iw}`);
+  await m.page.locator('[data-testid="handout-close"]').click();
   await m.page.screenshot({ path: '/tmp/opencode/ts-mobile-dashboard.png' });
   check('mobile: hero+dashboard reached with zero errors', m.errors.length === 0, m.errors.join(' | '));
 

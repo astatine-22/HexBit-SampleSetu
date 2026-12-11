@@ -26,11 +26,21 @@ export function decryptPII(stored) {
 
 export async function storePatientPII(pool, { patient_code, facility_id, pii }) {
   const encrypted_pii = encryptPII(pii);
-  await pool.query(
-    `INSERT INTO patient_pii (patient_code, facility_id, encrypted_pii) VALUES ($1,$2,$3)
-     ON CONFLICT (patient_code) DO UPDATE SET facility_id=EXCLUDED.facility_id, encrypted_pii=EXCLUDED.encrypted_pii, consent_recorded_at=NOW()`,
-    [patient_code, facility_id, encrypted_pii]);
-  return { patient_code, facility_id };
+  const row = (await pool.query(
+    `INSERT INTO patient_pii (patient_code, facility_id, encrypted_pii)
+     VALUES ($1,$2,$3)
+     ON CONFLICT (patient_code) DO UPDATE
+       SET facility_id=EXCLUDED.facility_id,
+           encrypted_pii=EXCLUDED.encrypted_pii,
+           consent_recorded_at=NOW(),
+           updated_at=NOW()
+     RETURNING updated_at, created_at`,
+    [patient_code, facility_id, encrypted_pii])).rows[0];
+  return {
+    patient_code, facility_id,
+    updated_at: row?.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+    created_at: row?.created_at ? new Date(row.created_at).toISOString() : null,
+  };
 }
 
 export async function getPatientPII(pool, patientCode) {
@@ -38,7 +48,40 @@ export async function getPatientPII(pool, patientCode) {
   if (!row) return null;
   return {
     patient_code: row.patient_code, facility_id: row.facility_id,
-    consent_recorded_at: row.consent_recorded_at, created_at: row.created_at,
+    consent_recorded_at: row.consent_recorded_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
     pii: decryptPII(row.encrypted_pii),
+  };
+}
+
+/** Facility-scoped delta feed. Rows are decrypted only after the caller has
+ *  passed the API's role + facility checks. ORDER BY updated_at ASC so a
+ *  client can persist nextSince and resume exactly where it stopped. */
+export async function listPatientPII(pool, { facility_id = null, since = null, limit = 200 } = {}) {
+  const bounded = Math.max(1, Math.min(500, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 200));
+  const where = [];
+  const params = [];
+  if (facility_id) { params.push(facility_id); where.push(`facility_id=$${params.length}`); }
+  if (since) { params.push(since); where.push(`updated_at > $${params.length}`); }
+  params.push(bounded);
+  const sql = `SELECT * FROM patient_pii
+    ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+    ORDER BY updated_at ASC, patient_code ASC
+    LIMIT $${params.length}`;
+  const rows = (await pool.query(sql, params)).rows;
+  const patients = rows.map(row => ({
+    patient_code: row.patient_code,
+    facility_id: row.facility_id,
+    consent_recorded_at: row.consent_recorded_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    pii: decryptPII(row.encrypted_pii),
+  }));
+  const last = patients[patients.length - 1];
+  return {
+    patients,
+    nextSince: last ? new Date(last.updated_at).toISOString() : (since || null),
+    limit: bounded,
   };
 }

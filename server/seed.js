@@ -1,8 +1,9 @@
 // Seed 6 facility-scoped demo accounts (idempotent). Run: npm run db:seed
 // Demo password for every account: Demo@1234 (documented in README — demo only).
-import { randomBytes, scryptSync } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { createPool } from './index.js';
+import { hashPassword } from './auth.js';
+export { hashPassword };
 
 export const DEMO_PASSWORD = 'Demo@1234';
 // Demo-only 2FA secret (hex) for the seeded pathologist; production would
@@ -17,11 +18,6 @@ export const DEMO_ACCOUNTS = [
   { user_id: 'u-tigga-mo',    email: 'dr.tigga@dharampur.sample-setu', phone: '+919876543214',    role: 'SUPERVISOR_MO', facility_id: 'Dharampur CHC',   district_id: 'Chhattisgarh', feRole: 'supervisor' },
   { user_id: 'u-das-admin',   email: 'k.das@district.sample-setu', phone: '+919876543215',        role: 'DISTRICT_ADMIN',facility_id: 'District Quality Cell', district_id: 'Chhattisgarh', feRole: 'auditor' },
 ];
-
-export function hashPassword(password) {
-  const salt = randomBytes(16);
-  return `${salt.toString('hex')}:${scryptSync(password, salt, 64).toString('hex')}`;
-}
 
 export async function seedUsers(pool) {
   let inserted = 0;

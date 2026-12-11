@@ -12,14 +12,152 @@ export const ROLES = {
   auditor:     { label: 'District Admin / Auditor',   actor: 'K. Das (DQA)',       home: 'District Quality Cell' },
 };
 export const TEST_TYPES = ['Complete Blood Count','Malaria Smear + RDT','Sputum AFB','Serum Biochemistry','Dengue NS1 Antigen'];
+// Short, judge-friendly labels for the registration form. Canonical values above
+// remain the ledger/domain keys so existing chains and tests stay valid.
+export const TEST_TYPE_LABELS = {
+  'Complete Blood Count': 'CBC',
+  'Malaria Smear + RDT': 'Malaria Rapid',
+  'Sputum AFB': 'TB Sputum',
+  'Serum Biochemistry': 'Serum Biochemistry',
+  'Dengue NS1 Antigen': 'Dengue NS1',
+};
 // Minimum specimen volume (mL) per test — pre-seal check at collection (Failure 1).
 export const MIN_VOLUME_ML = { 'Complete Blood Count':3, 'Malaria Smear + RDT':2, 'Sputum AFB':5, 'Serum Biochemistry':4, 'Dengue NS1 Antigen':3 };
 export const PHCS = ['Rampur PHC','Kusumpur PHC','Dharampur CHC','Belkheda PHC'];
+
+/* ---------- Crockford Base32 patient IDs (typo-proof) ----------
+   Alphabet excludes O/I/L/U. The final check character is computed from the
+   3-char PHC code + 4-char random body so a single substituted character (and
+   typical adjacent transpositions) fails validation, while legacy seeded
+   PAT-XXXX codes stay readable. */
+export const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+// 3^i mod 32 — position weights make single-character substitutions detectable.
+const CROCKFORD_WEIGHTS = [1, 3, 9, 27, 17, 19, 25, 11, 31, 29, 23, 5, 15, 13, 7, 21];
+const PHC_CODE_MAP = {
+  'Rampur PHC': 'RMP',
+  'Kusumpur PHC': 'KSP',
+  'Dharampur CHC': 'DHR',
+  'Belkheda PHC': 'BLK',
+};
+export function phcCodePrefix(phcName) {
+  return PHC_CODE_MAP[phcName] || 'PHC';
+}
+function crockfordValue(ch) {
+  const c = String(ch || '').toUpperCase();
+  if (c === 'O') return 0;          // Crockford aliases
+  if (c === 'I' || c === 'L') return 1;
+  const i = CROCKFORD_ALPHABET.indexOf(c);
+  return i >= 0 ? i : null;
+}
+export function crockfordCheckChar(body) {
+  let sum = 15; // domain salt (keeps the documented PAT-RMP-7K4M9 example stable)
+  [...String(body || '').toUpperCase()].forEach((ch, i) => {
+    sum += (crockfordValue(ch) ?? 0) * CROCKFORD_WEIGHTS[i % CROCKFORD_WEIGHTS.length];
+  });
+  return CROCKFORD_ALPHABET[((sum % 32) + 32) % 32];
+}
+export function validatePidCheck(pid) {
+  const normalized = String(pid || '').trim().toUpperCase();
+  // Legacy seeded / imported codes: PAT-2214, PAT-1987, ...
+  if (/^PAT-[A-Z0-9]{4}$/.test(normalized)) {
+    return { valid: true, normalized, legacy: true };
+  }
+  const m = normalized.match(/^PAT-([A-Z0-9]{3})-([A-Z0-9]{5})$/);
+  if (!m) {
+    return { valid: false, normalized, legacy: false, reason: 'Patient code must look like PAT-XXX-XXXXX (new) or PAT-XXXX (legacy).' };
+  }
+  const prefix = m[1], data = m[2].slice(0, 4), check = m[2][4];
+  const body = prefix + data;
+  if ([...body].some(ch => crockfordValue(ch) === null) || crockfordValue(check) === null) {
+    return { valid: false, normalized, legacy: false, reason: 'Patient code contains a character outside Crockford Base32 (O/I/L/U are not valid data characters).' };
+  }
+  const expected = crockfordCheckChar(body);
+  const supplied = CROCKFORD_ALPHABET[crockfordValue(check)];
+  if (supplied !== expected) {
+    return { valid: false, normalized, legacy: false, expected, reason: `Patient code check character is invalid (expected ${expected}). Check for a typing mistake.` };
+  }
+  return { valid: true, normalized, legacy: false, expected };
+}
+export function generateCrockfordPid(phcName, usedCodes = [], random = Math.random) {
+  const prefix = phcCodePrefix(phcName);
+  const used = new Set([...usedCodes].map(c => String(c).toUpperCase()));
+  for (let i = 0; i < 500; i++) {
+    let body = '';
+    for (let j = 0; j < 4; j++) {
+      const idx = Math.min(31, Math.max(0, Math.floor(random() * 32)));
+      body += CROCKFORD_ALPHABET[idx];
+    }
+    const code = `PAT-${prefix}-${body}${crockfordCheckChar(prefix + body)}`;
+    if (!used.has(code)) return code;
+  }
+  // Extremely unlikely fallback: still deterministic and check-character valid.
+  const stamp = Date.now().toString(32).toUpperCase().replace(/[^0-9A-Z]/g, '').slice(-4).padEnd(4, '0');
+  return `PAT-${prefix}-${stamp}${crockfordCheckChar(prefix + stamp)}`;
+}
+
+/* ---------- bounded local patient cache (LRU-ish) ---------- */
+export const MAX_CACHED_PATIENTS = 500;
+export function isPatientCode(code) {
+  const c = String(code || '').trim().toUpperCase();
+  return /^PAT-[A-Z0-9]{4}$/.test(c) || /^PAT-[A-Z0-9]{3}-[A-Z0-9]{5}$/.test(c);
+}
+export function capPatientCache(records = [], max = MAX_CACHED_PATIENTS) {
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : MAX_CACHED_PATIENTS;
+  const seen = new Set();
+  const unique = [];
+  for (const rec of Array.isArray(records) ? records : []) {
+    if (!rec || !isPatientCode(rec.code)) continue;
+    const key = String(rec.code).toUpperCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ ...rec, code: key });
+  }
+  const stamp = p => {
+    const t = Date.parse(p.lastUsedAt || p.updatedAt || p.createdAt || 0);
+    return Number.isFinite(t) ? t : 0;
+  };
+  return unique.sort((a, b) => stamp(b) - stamp(a)).slice(0, limit);
+}
+const normalizeName = s => String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+const phoneDigits = s => String(s || '').replace(/\D/g, '');
+function namesSimilar(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 4 && b.length >= 4 && (a.includes(b) || b.includes(a))) return true;
+  const at = a.split(' ').filter(t => t.length >= 3);
+  const bt = new Set(b.split(' ').filter(t => t.length >= 3));
+  return at.some(t => bt.has(t));
+}
+/** Non-blocking soft duplicate check for the intake form. Returns a cached
+ *  patient when the typed name is close (and phone agrees / is absent). */
+export function findSoftDuplicate(patients = [], { name, phone } = {}) {
+  const n = normalizeName(name), p = phoneDigits(phone);
+  if (n.length < 2) return null;
+  for (const rec of Array.isArray(patients) ? patients : []) {
+    if (!rec || !isPatientCode(rec.code)) continue;
+    const rn = normalizeName(rec.name || rec.maskedName);
+    if (!namesSimilar(n, rn)) continue;
+    const rp = phoneDigits(rec.phone || rec.familyOrAshaPhone);
+    if (!p || !rp || p.slice(-10) === rp.slice(-10) || n === rn) return rec;
+  }
+  return null;
+}
 export const LABS = ['District Lab','Mission Hospital Lab','Medical College Lab'];
 export const QC_REJECT_REASONS = ['Insufficient volume','Haemolysed sample','Temperature excursion','Broken / leaking seal','Wrong container or label mismatch','Delayed beyond stability window'];
 export const DELAY_REASONS = ['Vehicle breakdown','Road / weather disruption','Courier delayed at another facility','Cold-box problem'];
 export const STATUSES = ['COLLECTED','WITH_COURIER','RECEIVED','QC_ACCEPTED','RESULT_LOCKED','AUTHORISED','QUARANTINED','REJECTED'];
 export const SLA_HOURS = 24, STUCK_COURIER_HOURS = 6, STUCK_PICKUP_HOURS = 12;
+
+/** Auto-generate a pseudonymised PAT-xxxx token, skipping any code already used
+ *  by the ledger or the local patient registry. PII never participates. */
+export function generatePatientCode(usedCodes = [], random = Math.random) {
+  const used = new Set([...usedCodes].map(c => String(c).toUpperCase()));
+  for (let i = 0; i < 200; i++) {
+    const code = `PAT-${Math.floor(random() * 9000) + 1000}`;
+    if (!used.has(code)) return code;
+  }
+  return `PAT-${String(Date.now()).slice(-4)}`;
+}
 
 /* ----- offline TOTP/HMAC (RFC 4226 HOTP + RFC 6238 TOTP, 30s step) -----
    Demo route key stands in for the per-route key provisioned to PHC/courier/lab
@@ -104,7 +242,8 @@ export function emptyState() {
 export function createSpecimen(stateIn, input, actor, role) {
   const state = clone(stateIn);
   requireRole(role, ['collector'], 'Registering a specimen');
-  if (!/^[A-Z0-9-]{4,16}$/i.test(input.patCode || '')) throw new Error('Patient code must be 4–16 letters/digits (no names — pseudonymised code only).');
+  const pidCheck = validatePidCheck(input.patCode);
+  if (!pidCheck.valid) throw new Error(`${pidCheck.reason} Use the patient selector to generate a valid pseudonymised code (no names).`);
   if (!TEST_TYPES.includes(input.testType)) throw new Error('Pick a test type.');
   if (!input.sealIntact) throw new Error('Pre-seal check failed: confirm the tamper-evident seal is intact before registering.');
   if (!input.coldPackOk) throw new Error('Pre-seal check failed: conditioned cold packs / cold box must be confirmed before dispatch.');

@@ -129,6 +129,7 @@ test('committed migrations directory holds the baseline + index migration', asyn
   const files = (await readdir(MIGRATIONS_DIR)).filter(f => f.endsWith('.sql')).sort();
   assert.ok(files.includes('001_initial_schema.sql'), JSON.stringify(files));
   assert.ok(files.includes('002_indexes_and_ops.sql'));
+  assert.ok(files.includes('003_invites.sql'));
   const { readFile } = await import('node:fs/promises');
   const base = await readFile(path.join(MIGRATIONS_DIR, '001_initial_schema.sql'), 'utf8');
   assert.match(base, /CREATE TABLE IF NOT EXISTS custody_events/);
@@ -136,4 +137,7 @@ test('committed migrations directory holds the baseline + index migration', asyn
   const idx = await readFile(path.join(MIGRATIONS_DIR, '002_indexes_and_ops.sql'), 'utf8');
   assert.match(idx, /idx_specimens_status_dispatched/);
   assert.match(idx, /idx_custody_events_specimen_seq/);
+  const invites = await readFile(path.join(MIGRATIONS_DIR, '003_invites.sql'), 'utf8');
+  assert.match(invites, /CREATE TABLE IF NOT EXISTS staff_invites/);
+  assert.match(invites, /code_hash/);
 });

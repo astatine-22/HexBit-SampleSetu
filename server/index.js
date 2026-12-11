@@ -1,20 +1,21 @@
 // sample_setu sync & read API — Node built-in http + pg (minimal deps).
 // Run: DATABASE_URL=postgres://user:pass@host:5433/db npm run server
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
 import pg from 'pg';
 import { syncBatch, canonicalOf } from './sync.js';
-import { hashEvent, GENESIS } from '../src/lib/domain.js';
+import { hashEvent, GENESIS, validatePidCheck } from '../src/lib/domain.js';
 import { sha256Hex } from '../src/lib/sha256.js';
 import { hmacHex } from './auth.js';
 import { runSlaSweep, startWorker } from './worker.js';
 import { notifyForEvents } from './notify.js';
-import { storePatientPII, getPatientPII } from './privacy.js';
+import { storePatientPII, getPatientPII, listPatientPII } from './privacy.js';
 import { buildFhirReport, recordAndDispatchExport } from './interop.js';
 import { verifyTotp, DELAY_REASONS } from '../src/lib/domain.js';
-import { signJwt, verifyJwt, verifyPassword, provisionDevice } from './auth.js';
+import { signJwt, verifyJwt, verifyPassword, provisionDevice, hashPassword, normalizePhone, hashInviteCode, generateInviteCode, verifyTotpSecret } from './auth.js';
 import {
   assertProductionConfig, createRateLimiter, createTwoFaLockout, verifySmsWebhook,
   corsOrigins, isOriginAllowed, securityHeaders, MAX_BODY_BYTES,
@@ -153,6 +154,7 @@ function signedWireEvent({ seq, prev, id, type, actor, role, payloadText, payloa
   };
 }
 const TERMINAL = ['REJECTED', 'QUARANTINED', 'AUTHORISED'];
+const STAFF_ROLES = new Set(['PHC_STAFF','COURIER','LAB_TECH','PATHOLOGIST','SUPERVISOR_MO','DISTRICT_ADMIN']);
 
 export function createServer(pool, opts = {}) {
   const nowFn = opts.now || (() => Date.now());
@@ -188,7 +190,7 @@ export function createServer(pool, opts = {}) {
       }
       if (req.method === 'OPTIONS') { sendJson(res, 204, {}, req); return; }
       // Liveness: no DB call, always fast.
-      if (req.method === 'GET' && url.pathname === '/health') {
+      if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) {
         sendJson(res, 200, { ok: true, service: 'sample_setu', uptime_s: Math.round((nowFn() - startedAt) / 1000) });
         return;
       }
@@ -218,17 +220,163 @@ export function createServer(pool, opts = {}) {
 
       if (req.method === 'POST' && url.pathname === '/api/auth/login') {
         let b; try { b = await readJson(req); } catch (e) { sendJson(res, e.code === 'BODY_TOO_LARGE' ? 413 : 400, { error: e.code === 'BODY_TOO_LARGE' ? 'payload too large' : 'invalid JSON' }); return; }
+        const identifier = String(b.identifier ?? b.email ?? '').trim();
         const ipKey = `login:ip:${clientIp(req)}`;
-        const emailKey = `login:email:${String(b.email || '').toLowerCase()}`;
-        const r1 = loginLimiter.hit(ipKey); const r2 = loginLimiter.hit(emailKey);
+        const idKey = `login:id:${identifier.toLowerCase()}`;
+        const r1 = loginLimiter.hit(ipKey); const r2 = loginLimiter.hit(idKey);
         if (!r1.allowed || !r2.allowed) { tooMany(res, req, Math.max(r1.retryAfterSec, r2.retryAfterSec), { error: 'too many login attempts — try again later' }); return; }
-        const user = (await pool.query('SELECT * FROM users WHERE email=$1', [b.email || ''])).rows[0];
+        if (!identifier || !b.password) { sendJson(res, 400, { error: 'identifier (email or phone) and password required' }); return; }
+        const isEmail = identifier.includes('@');
+        const phone = isEmail ? '' : normalizePhone(identifier);
+        const user = (await pool.query(
+          'SELECT * FROM users WHERE lower(email)=lower($1) OR ($2 <> \'\' AND phone=$2) LIMIT 1',
+          [identifier, phone])).rows[0];
         if (!user || !user.active || !verifyPassword(b.password || '', user.password_hash)) {
-          sendJson(res, 401, { error: 'invalid email/password' }); return;
+          sendJson(res, 401, { error: 'invalid credentials' }); return;
+        }
+        let requires2fa = user.role === 'PATHOLOGIST';
+        if (requires2fa && b.totp_2fa_code) {
+          if (twoFa.isLocked(user.user_id)) {
+            tooMany(res, req, Math.ceil(10 * 60), { error: '2fa-locked — cooldown active', reason: '2fa-locked', requires_2fa: true });
+            return;
+          }
+          if (!verifyTotpSecret(user.totp_2fa_secret, b.totp_2fa_code)) {
+            const lk = twoFa.fail(user.user_id);
+            if (lk.locked) { tooMany(res, req, lk.retryAfterSec, { error: '2fa-locked — too many failed 2FA attempts', reason: '2fa-locked', requires_2fa: true }); return; }
+            sendJson(res, 403, { error: 'invalid totp_2fa_code', requires_2fa: true, remaining2faAttempts: lk.remaining }); return;
+          }
+          twoFa.succeed(user.user_id);
+          requires2fa = false;
         }
         const dev = await provisionDevice(pool, { user_id: user.user_id, facility_id: user.facility_id, device_id: b.device_id || undefined });
         if (dev.error) { sendJson(res, dev.status || 403, { error: dev.error }); return; }
-        sendJson(res, 200, { token: signJwt(user), user: publicUser(user), device: { device_id: dev.device_id, secret_hex: dev.secret_hex } });
+        sendJson(res, 200, {
+          token: signJwt(user), user: publicUser(user),
+          device: { device_id: dev.device_id, secret_hex: dev.secret_hex },
+          requires_2fa: requires2fa,
+          totp_enrolled: Boolean(user.totp_2fa_secret),
+        });
+        return;
+      }
+
+      // Pathologist login step-up: verifies the 6-digit TOTP against the enrolled secret.
+      if (req.method === 'POST' && url.pathname === '/api/auth/step-up') {
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        if (user.role !== 'PATHOLOGIST') { sendJson(res, 403, { error: 'step-up is only required for PATHOLOGIST' }); return; }
+        if (!user.totp_2fa_secret) { sendJson(res, 409, { error: 'no 2FA secret enrolled — activate a new invite to enrol' }); return; }
+        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        if (twoFa.isLocked(user.user_id)) { tooMany(res, req, Math.ceil(10 * 60), { error: '2fa-locked — cooldown active', reason: '2fa-locked' }); return; }
+        if (!verifyTotpSecret(user.totp_2fa_secret, b.totp_2fa_code ?? b.code)) {
+          const lk = twoFa.fail(user.user_id);
+          if (lk.locked) { tooMany(res, req, lk.retryAfterSec, { error: '2fa-locked — too many failed 2FA attempts', reason: '2fa-locked' }); return; }
+          sendJson(res, 403, { error: 'invalid totp_2fa_code', remaining2faAttempts: lk.remaining }); return;
+        }
+        twoFa.succeed(user.user_id);
+        sendJson(res, 200, { ok: true, user: publicUser(user) });
+        return;
+      }
+
+      // Single-use invite preview (no secrets, no PII beyond the name the admin typed).
+      const inviteMatch = url.pathname.match(/^\/api\/auth\/invite\/([^/]+)$/);
+      if (req.method === 'GET' && inviteMatch) {
+        const code = decodeURIComponent(inviteMatch[1]);
+        const inv = (await pool.query('SELECT * FROM staff_invites WHERE code_hash=$1', [hashInviteCode(code)])).rows[0];
+        if (!inv) { sendJson(res, 404, { error: 'invite not found' }); return; }
+        if (inv.used_at) { sendJson(res, 410, { error: 'invite already used' }); return; }
+        if (new Date(inv.expires_at).getTime() <= nowFn()) { sendJson(res, 410, { error: 'invite expired' }); return; }
+        sendJson(res, 200, { name: inv.name, role: inv.role, facility_id: inv.facility_id });
+        return;
+      }
+
+      // Activate an invite: role/facility are locked by the invite row, never the body.
+      if (req.method === 'POST' && url.pathname === '/api/auth/activate') {
+        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        const code = String(b.code || '').trim();
+        const password = String(b.password || '');
+        const device_id = String(b.device_id || '').trim();
+        if (!code || !password || !device_id) { sendJson(res, 400, { error: 'code, password and device_id required' }); return; }
+        if (password.length < 8) { sendJson(res, 400, { error: 'password must be at least 8 characters' }); return; }
+        const codeHash = hashInviteCode(code);
+        const client = await pool.connect();
+        let committed = false;
+        try {
+          await client.query('BEGIN');
+          const inv = (await client.query('SELECT * FROM staff_invites WHERE code_hash=$1 FOR UPDATE', [codeHash])).rows[0];
+          if (!inv) { await client.query('ROLLBACK'); sendJson(res, 404, { error: 'invite not found' }); return; }
+          if (inv.used_at) { await client.query('ROLLBACK'); sendJson(res, 410, { error: 'invite already used' }); return; }
+          if (new Date(inv.expires_at).getTime() <= nowFn()) { await client.query('ROLLBACK'); sendJson(res, 410, { error: 'invite expired' }); return; }
+          const email = String(inv.email || `${String(inv.phone).replace(/\D/g, '')}@staff.sample-setu`).toLowerCase();
+          const exists = (await client.query('SELECT user_id FROM users WHERE lower(email)=lower($1) OR phone=$2 LIMIT 1', [email, inv.phone])).rows[0];
+          if (exists) { await client.query('ROLLBACK'); sendJson(res, 409, { error: 'an account already exists for this phone/email' }); return; }
+          const used = await client.query('UPDATE staff_invites SET used_at=NOW() WHERE code_hash=$1 AND used_at IS NULL', [codeHash]);
+          if (!used.rowCount) { await client.query('ROLLBACK'); sendJson(res, 410, { error: 'invite already used' }); return; }
+          const user_id = `u-${randomBytes(6).toString('hex')}`;
+          const totpSecret = inv.role === 'PATHOLOGIST' ? randomBytes(32).toString('hex') : null;
+          await client.query(
+            `INSERT INTO users (user_id,email,password_hash,role,facility_id,district_id,totp_2fa_secret,phone)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+            [user_id, email, hashPassword(password), inv.role, inv.facility_id, inv.district_id, totpSecret, inv.phone]);
+          const dev = await provisionDevice(client, { user_id, facility_id: inv.facility_id, device_id });
+          if (dev.error) { await client.query('ROLLBACK'); sendJson(res, dev.status || 403, { error: dev.error }); return; }
+          const userRow = { user_id, email, role: inv.role, facility_id: inv.facility_id, district_id: inv.district_id };
+          await client.query('COMMIT'); committed = true;
+          sendJson(res, 200, {
+            token: signJwt(userRow), user: publicUser(userRow),
+            device: { device_id: dev.device_id, secret_hex: dev.secret_hex },
+            requires_2fa: inv.role === 'PATHOLOGIST',
+            totp_setup_secret: totpSecret,
+          });
+        } catch {
+          if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
+          sendJson(res, 500, { error: 'activation failed' });
+        } finally { client.release(); }
+        return;
+      }
+
+      // District admin / supervisor provisions an expiring single-use staff invite.
+      if (req.method === 'POST' && url.pathname === '/api/admin/invites') {
+        const admin = await userFromRequest(pool, req);
+        if (!admin) { sendJson(res, 401, { error: 'missing/invalid token' }); return; }
+        if (!['DISTRICT_ADMIN', 'SUPERVISOR_MO'].includes(admin.role)) {
+          sendJson(res, 403, { error: 'only DISTRICT_ADMIN / SUPERVISOR_MO may create invites' }); return;
+        }
+        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        const name = String(b.name || '').trim();
+        const phone = normalizePhone(b.phone);
+        const role = String(b.role || '').toUpperCase();
+        const facility_id = String(b.facility_id || '').trim();
+        const email = b.email ? String(b.email).trim().toLowerCase() : null;
+        if (!name || !phone || !STAFF_ROLES.has(role) || !facility_id) {
+          sendJson(res, 400, { error: 'name, phone, role and facility_id required' }); return;
+        }
+        if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { sendJson(res, 400, { error: 'invalid email' }); return; }
+        if (admin.role === 'SUPERVISOR_MO') {
+          if (!['PHC_STAFF','COURIER','LAB_TECH'].includes(role)) {
+            sendJson(res, 403, { error: 'supervisor may only invite PHC_STAFF / COURIER / LAB_TECH' }); return;
+          }
+          if (facility_id !== admin.facility_id) {
+            sendJson(res, 403, { error: 'supervisor may only invite into their own facility' }); return;
+          }
+        }
+        const district_id = String(b.district_id || admin.district_id || '').trim();
+        if (!district_id) { sendJson(res, 400, { error: 'district_id required' }); return; }
+        const expires_at = new Date(nowFn() + 48 * 3600 * 1000);
+        let code = null, inserted = false;
+        for (let i = 0; i < 5 && !inserted; i++) {
+          code = generateInviteCode();
+          const r = await pool.query(
+            `INSERT INTO staff_invites (code_hash,name,phone,email,role,facility_id,district_id,expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (code_hash) DO NOTHING`,
+            [hashInviteCode(code), name, phone, email, role, facility_id, district_id, expires_at]);
+          inserted = r.rowCount === 1;
+        }
+        if (!inserted) { sendJson(res, 500, { error: 'could not allocate invite code' }); return; }
+        sendJson(res, 200, {
+          code, name, role, facility_id, district_id,
+          expires_at: expires_at.toISOString(),
+          note: 'Shown once. Give this code to the staff member; it expires in 48 hours and is single-use.',
+        });
         return;
       }
 
@@ -268,18 +416,68 @@ export function createServer(pool, opts = {}) {
 
 
 
-      // ---- Stage 11: DPDP encrypted PII endpoints ----
+      // ---- Stage 11/15: DPDP encrypted PII endpoints ----
+      // Facility-scoped patient intake roles. COURIER / LAB_TECH / PATHOLOGIST
+      // must never enumerate or create patient identities.
+      const PATIENT_INTAKE_ROLES = new Set(['PHC_STAFF', 'SUPERVISOR_MO', 'DISTRICT_ADMIN']);
+      const patientFacilityFor = (user, requested) => {
+        if (user.role === 'DISTRICT_ADMIN') return String(requested || user.facility_id || '').trim();
+        return String(user.facility_id || '').trim();
+      };
+
       if (req.method === 'POST' && url.pathname === '/api/patients/pii') {
         const user = await userFromRequest(pool, req);
         if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
-        if (!['PHC_STAFF', 'SUPERVISOR_MO'].includes(user.role)) { sendJson(res, 403, { error: 'only PHC_STAFF / SUPERVISOR_MO may record patient PII' }); return; }
+        if (!PATIENT_INTAKE_ROLES.has(user.role)) { sendJson(res, 403, { error: 'only PHC_STAFF / SUPERVISOR_MO / DISTRICT_ADMIN may record patient PII' }); return; }
         let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
         const patient_code = String(b.patient_code || b.patientCode || '').toUpperCase();
         const pii = b.pii && typeof b.pii === 'object' ? b.pii
           : Object.fromEntries(Object.entries(b).filter(([k]) => !['patient_code', 'patientCode'].includes(k)));
         if (!patient_code || !Object.keys(pii).length) { sendJson(res, 400, { error: 'patient_code and pii fields required' }); return; }
-        const stored = await storePatientPII(pool, { patient_code, facility_id: user.facility_id || 'UNKNOWN', pii });
-        sendJson(res, 200, { stored: true, patient_code: stored.patient_code, facility_id: stored.facility_id });
+        const pid = validatePidCheck(patient_code);
+        if (!pid.valid) { sendJson(res, 400, { error: pid.reason }); return; }
+        const facility_id = patientFacilityFor(user, b.facility_id);
+        const stored = await storePatientPII(pool, { patient_code: pid.normalized, facility_id: facility_id || 'UNKNOWN', pii });
+        sendJson(res, 200, { stored: true, patient_code: stored.patient_code, facility_id: stored.facility_id, updated_at: stored.updated_at });
+        return;
+      }
+
+      // Delta sync / facility-scoped patient list (encrypted at rest, decrypted
+      // for authorised facility staff only). ?since=ISO&limit=N (default 200, max 500).
+      if (req.method === 'GET' && url.pathname === '/api/patients') {
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        if (!PATIENT_INTAKE_ROLES.has(user.role)) { sendJson(res, 403, { error: 'patient search/list is restricted to PHC_STAFF / SUPERVISOR_MO / DISTRICT_ADMIN' }); return; }
+        const facility_id = user.role === 'DISTRICT_ADMIN'
+          ? (String(url.searchParams.get('facility_id') || '').trim() || null)
+          : String(user.facility_id || '').trim();
+        if (user.role !== 'DISTRICT_ADMIN' && !facility_id) { sendJson(res, 403, { error: 'facility scope missing for this account' }); return; }
+        const sinceRaw = url.searchParams.get('since');
+        if (sinceRaw && !Number.isFinite(Date.parse(sinceRaw))) { sendJson(res, 400, { error: 'since must be an ISO timestamp' }); return; }
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw === null ? 200 : Number(limitRaw);
+        if (!Number.isFinite(limit) || limit < 1) { sendJson(res, 400, { error: 'limit must be a positive number' }); return; }
+        const out = await listPatientPII(pool, { facility_id, since: sinceRaw || null, limit });
+        sendJson(res, 200, { patients: out.patients, nextSince: out.nextSince, count: out.patients.length, limit: out.limit });
+        return;
+      }
+
+      // Full patient intake (same encrypted store as /api/patients/pii).
+      if (req.method === 'POST' && url.pathname === '/api/patients') {
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        if (!PATIENT_INTAKE_ROLES.has(user.role)) { sendJson(res, 403, { error: 'patient registration is restricted to PHC_STAFF / SUPERVISOR_MO / DISTRICT_ADMIN' }); return; }
+        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        const rawCode = String(b.patient_code || b.patientCode || '').toUpperCase();
+        const pid = validatePidCheck(rawCode);
+        if (!pid.valid) { sendJson(res, 400, { error: pid.reason }); return; }
+        const pii = b.pii && typeof b.pii === 'object' ? b.pii
+          : Object.fromEntries(Object.entries(b).filter(([k]) => !['patient_code', 'patientCode', 'facility_id'].includes(k)));
+        if (!String(pii.name || '').trim() && !String(pii.maskedName || '').trim()) { sendJson(res, 400, { error: 'patient name required' }); return; }
+        const facility_id = patientFacilityFor(user, b.facility_id);
+        if (!facility_id) { sendJson(res, 400, { error: 'facility_id required' }); return; }
+        const stored = await storePatientPII(pool, { patient_code: pid.normalized, facility_id, pii });
+        sendJson(res, 200, { stored: true, patient_code: stored.patient_code, facility_id: stored.facility_id, updated_at: stored.updated_at });
         return;
       }
       const piiMatch = url.pathname.match(/^\/api\/patients\/([^/]+)\/pii$/);

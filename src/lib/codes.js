@@ -7,6 +7,13 @@ import qrcode from 'qrcode-generator';
 import { hmacSha256Bytes, asciiBytes, hexToBytes } from './sha256.js';
 import { ROUTE_KEY_DEMO, totpCounter } from './domain.js';
 
+// Patient-ID helpers live with the ledger domain; re-exported here so codecs
+// and UI helpers can import the Crockford toolkit from one place.
+export {
+  CROCKFORD_ALPHABET, phcCodePrefix, crockfordCheckChar,
+  generateCrockfordPid, validatePidCheck,
+} from './domain.js';
+
 export const CODE128_B_PATTERNS = [
   '11011001100','11001101100','11001100110','10010011000','10010001100',
   '10001001100','10011001000','10011000100','10001100100','11001001000',

@@ -1,8 +1,49 @@
 // Auth primitives — node:crypto only (scrypt + HMAC-SHA256 JWT + timing-safe compares).
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { hotpCode, totpCounter } from '../src/lib/domain.js';
+import { hexToBytes } from '../src/lib/sha256.js';
 
 export const JWT_SECRET = process.env.JWT_SECRET || 'sample_setu-dev-jwt-secret-change-in-production';
 export const JWT_TTL_SEC = 8 * 3600;
+export const INVITE_TTL_HOURS = 48;
+const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function hashPassword(password) {
+  const salt = randomBytes(16);
+  return `${salt.toString('hex')}:${scryptSync(password, salt, 64).toString('hex')}`;
+}
+
+/** Canonical Indian phone form (+91XXXXXXXXXX) so 98765 43210, +91… and
+ *  email-style identifiers never collide in a lookup by accident. */
+export function normalizePhone(input) {
+  const digits = String(input || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return `+91${digits}`;
+  if (digits.length === 12 && digits.startsWith('91')) return `+${digits}`;
+  return `+${digits}`;
+}
+
+/** Invite codes are 8 characters from an unambiguous alphabet; stored only as SHA-256. */
+export function normalizeInviteCode(code) {
+  return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+export function hashInviteCode(code) {
+  return createHash('sha256').update(normalizeInviteCode(code)).digest('hex');
+}
+export function generateInviteCode() {
+  return Array.from(randomBytes(8), b => INVITE_ALPHABET[b % INVITE_ALPHABET.length]).join('');
+}
+
+/** Staff-login TOTP check (±1 time-step), separate from the per-event replay guard. */
+export function verifyTotpSecret(secretHex, code, now = Date.now()) {
+  if (!secretHex || !code) return false;
+  let secret;
+  try { secret = hexToBytes(secretHex); } catch { return false; }
+  const c = totpCounter(now);
+  const candidate = String(code).trim();
+  for (const d of [-1, 0, 1]) if (hotpCode(secret, c + d) === candidate) return true;
+  return false;
+}
 
 function b64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -52,6 +93,7 @@ export async function provisionDevice(pool, { user_id, facility_id, device_id })
   const id = device_id || `dev-${user_id}-${randomBytes(4).toString('hex')}`;
   const existing = (await pool.query('SELECT * FROM device_keys WHERE device_id=$1', [id])).rows[0];
   if (existing) {
+    if (existing.user_id && existing.user_id !== user_id) return { error: 'device belongs to another user', status: 409 };
     if (existing.status === 'REVOKED') return { error: 'device revoked', status: 403 };
     return { device_id: existing.device_id, secret_hex: existing.secret_hex, status: existing.status };
   }

@@ -98,8 +98,10 @@ CREATE TABLE IF NOT EXISTS patient_pii (
   facility_id        TEXT NOT NULL,
   encrypted_pii      TEXT NOT NULL,
   consent_recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  created_at         TIMESTAMPTZ DEFAULT NOW()
+  created_at         TIMESTAMPTZ DEFAULT NOW(),
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE INDEX IF NOT EXISTS idx_patient_pii_facility_updated ON patient_pii (facility_id, updated_at DESC);
 
 -- Stage 11: FHIR R4 / LIMS export audit log
 CREATE TABLE IF NOT EXISTS lims_exports (
@@ -123,3 +125,17 @@ ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_status_check
 ALTER TABLE lims_exports ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE lims_exports ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE lims_exports ADD COLUMN IF NOT EXISTS last_error TEXT;
+
+-- Stage 3 (auth): expiring single-use staff invites (hash-only storage).
+CREATE TABLE IF NOT EXISTS staff_invites (
+  code_hash   TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  phone       TEXT NOT NULL,
+  email       TEXT,
+  role        TEXT NOT NULL CHECK (role IN ('PHC_STAFF','COURIER','LAB_TECH','PATHOLOGIST','SUPERVISOR_MO','DISTRICT_ADMIN')),
+  facility_id TEXT NOT NULL,
+  district_id TEXT NOT NULL,
+  expires_at  TIMESTAMPTZ NOT NULL,
+  used_at     TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_staff_invites_expires ON staff_invites (expires_at);
