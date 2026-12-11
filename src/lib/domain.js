@@ -1,0 +1,485 @@
+import { sha256Hex, sha256Bytes, hmacSha256Bytes } from './sha256.js';
+
+export const GENESIS = '0000000000000000000000000000000000000000000000000000000000000000';
+export const TEMP_MIN = 2, TEMP_MAX = 8; // cold-chain window °C (2–8°C refrigerated transport)
+
+export const ROLES = {
+  collector:   { label: 'PHC / Collection Staff', actor: 'Asha Verma (ANM)',   home: 'Rampur PHC' },
+  courier:     { label: 'Courier',            actor: 'Ravi Kumar (rider)', home: 'PHC → District Lab route' },
+  labtech:     { label: 'Lab Technician',     actor: 'Meena Joshi (MLT)',  home: 'District Lab' },
+  pathologist: { label: 'Authorising Pathologist', actor: 'Dr. S. Rao',    home: 'District Lab' },
+  supervisor:  { label: 'Supervising Clinician / MO', actor: 'Dr. P. Tigga (MO)', home: 'Block PHC / CHC' },
+  auditor:     { label: 'District Admin / Auditor',   actor: 'K. Das (DQA)',       home: 'District Quality Cell' },
+};
+export const TEST_TYPES = ['Complete Blood Count','Malaria Smear + RDT','Sputum AFB','Serum Biochemistry','Dengue NS1 Antigen'];
+// Minimum specimen volume (mL) per test — pre-seal check at collection (Failure 1).
+export const MIN_VOLUME_ML = { 'Complete Blood Count':3, 'Malaria Smear + RDT':2, 'Sputum AFB':5, 'Serum Biochemistry':4, 'Dengue NS1 Antigen':3 };
+export const PHCS = ['Rampur PHC','Kusumpur PHC','Dharampur CHC','Belkheda PHC'];
+export const LABS = ['District Lab','Mission Hospital Lab','Medical College Lab'];
+export const QC_REJECT_REASONS = ['Insufficient volume','Haemolysed sample','Temperature excursion','Broken / leaking seal','Wrong container or label mismatch','Delayed beyond stability window'];
+export const DELAY_REASONS = ['Vehicle breakdown','Road / weather disruption','Courier delayed at another facility','Cold-box problem'];
+export const STATUSES = ['COLLECTED','WITH_COURIER','RECEIVED','QC_ACCEPTED','RESULT_LOCKED','AUTHORISED','QUARANTINED','REJECTED'];
+export const SLA_HOURS = 24, STUCK_COURIER_HOURS = 6, STUCK_PICKUP_HOURS = 12;
+
+/* ----- offline TOTP/HMAC (RFC 4226 HOTP + RFC 6238 TOTP, 30s step) -----
+   Demo route key stands in for the per-route key provisioned to PHC/courier/lab
+   devices at enrolment. Both sides derive the same secret locally; the receiver
+   recomputes TOTP for counters −1/0/+1 — no internet, no SMS, code expires. */
+export const ROUTE_KEY_DEMO = 'DEMO-ROUTE-KEY-CHHATTISGARH-PHC-DISTRICT-001';
+export function handoffSecretBytes(specimenId, stage) {
+  return sha256Bytes(`${ROUTE_KEY_DEMO}|${specimenId}|stage${stage}`);
+}
+export function hotpCode(secretBytes, counter, digits = 6) {
+  const msg = new Uint8Array(8); new DataView(msg.buffer).setUint32(4, counter >>> 0);
+  // counters here are < 2^32 (30s steps since epoch ≈ 1.9e7·… fits); high word:
+  new DataView(msg.buffer).setUint32(0, Math.floor(counter / 4294967296));
+  const h = hmacSha256Bytes(secretBytes, msg);
+  const off = h[31] & 0x0f;
+  const bin = ((h[off] & 0x7f) << 24) | ((h[off+1] & 0xff) << 16) | ((h[off+2] & 0xff) << 8) | (h[off+3] & 0xff);
+  return String(bin % (10 ** digits)).padStart(digits, '0');
+}
+export const totpCounter = (timeMs = Date.now()) => Math.floor(timeMs / 30000);
+export function totpCode(secretBytes, timeMs = Date.now()) { return hotpCode(secretBytes, totpCounter(timeMs)); }
+
+const clone = s => JSON.parse(JSON.stringify(s));
+export const inTempRange = t => t >= TEMP_MIN && t <= TEMP_MAX;
+export const specimenIdFor = seq => 'BC-' + String(seq).padStart(5, '0');
+
+function canonical(ev) {
+  return [ev.specimenId, ev.type, ev.actor, ev.role, ev.ts, ev.payload, ev.prevHash].join('|');
+}
+export function hashEvent(ev) { return sha256Hex(canonical(ev)); }
+
+// Append one hash-chained ledger event. payload must be a stable string.
+export function appendEvent(state, { specimenId, type, actor, role, ts, payload, otpHash = null }) {
+  const prev = state.ledger.length ? state.ledger[state.ledger.length - 1].hash : GENESIS;
+  const ev = {
+    seq: state.ledger.length + 1, specimenId, type, actor, role,
+    ts: ts ?? new Date().toISOString(), payload: String(payload ?? ''), prevHash: prev, otpHash,
+    sync: state.online ? 'synced' : 'pending',
+  };
+  ev.hash = hashEvent(ev);
+  state.ledger.push(ev);
+  return ev;
+}
+
+function getSpecimen(state, id) {
+  const s = state.specimens.find(x => x.id === id);
+  if (!s) throw new Error(`Specimen ${id} not found`);
+  return s;
+}
+function requireRole(role, allowed, action) {
+  if (!allowed.includes(role)) {
+    const e = new Error(`${action} requires role: ${allowed.map(r => ROLES[r].label).join(' or ')}. You are acting as ${ROLES[role].label}.`);
+    e.ghost = true; throw e;
+  }
+}
+
+/** Validate a persisted state blob (localStorage). Malformed/corrupt data
+ *  (truncated JSON already handled by caller, wrong shapes, unknown statuses)
+ *  recovers to a fresh seeded state instead of crashing the app. */
+export function sanitizeState(raw) {
+  try {
+    if (!raw || typeof raw !== 'object') return seedState();
+    if (!Array.isArray(raw.specimens) || !Array.isArray(raw.ledger)) return seedState();
+    const okSpec = s => s && typeof s === 'object' && typeof s.id === 'string' && STATUSES.includes(s.status) && typeof s.patCode === 'string' && Array.isArray(s.tempReadings);
+    if (!raw.specimens.every(okSpec)) return seedState();
+    const okEv = ev => ev && typeof ev === 'object' && typeof ev.hash === 'string' && typeof ev.prevHash === 'string' && typeof ev.type === 'string';
+    if (!raw.ledger.every(okEv)) return seedState();
+    return {
+      specimens: raw.specimens, ledger: raw.ledger,
+      online: raw.online !== false,
+      ghostAttempts: Number.isFinite(raw.ghostAttempts) ? raw.ghostAttempts : 0,
+      nextSeq: Number.isFinite(raw.nextSeq) ? raw.nextSeq : 412 + raw.specimens.length,
+      role: ROLES[raw.role] ? raw.role : 'collector',
+    };
+  } catch { return seedState(); }
+}
+
+/* ---------- state factory + seed ---------- */
+export function emptyState() {
+  return { specimens: [], ledger: [], online: true, ghostAttempts: 0, nextSeq: 412, role: 'collector' };
+}
+
+export function createSpecimen(stateIn, input, actor, role) {
+  const state = clone(stateIn);
+  requireRole(role, ['collector'], 'Registering a specimen');
+  if (!/^[A-Z0-9-]{4,16}$/i.test(input.patCode || '')) throw new Error('Patient code must be 4–16 letters/digits (no names — pseudonymised code only).');
+  if (!TEST_TYPES.includes(input.testType)) throw new Error('Pick a test type.');
+  if (!input.sealIntact) throw new Error('Pre-seal check failed: confirm the tamper-evident seal is intact before registering.');
+  if (!input.coldPackOk) throw new Error('Pre-seal check failed: conditioned cold packs / cold box must be confirmed before dispatch.');
+  const temp = Number(input.packTemp);
+  if (!Number.isFinite(temp)) throw new Error('Enter the packing temperature (°C).');
+  const minVol = MIN_VOLUME_ML[input.testType];
+  const volume = Number(input.volumeMl);
+  if (!Number.isFinite(volume) || volume <= 0) throw new Error(`Enter the collected volume (mL). ${input.testType} needs at least ${minVol} mL.`);
+  if (volume < minVol) throw new Error(`Inadequate volume: ${volume} mL collected, ${input.testType} requires ≥ ${minVol} mL. Registration blocked — recollect before sealing (prevents a wasted journey that would be rejected at the lab).`);
+  const id = specimenIdFor(state.nextSeq++);
+  const ts = new Date().toISOString();
+  const s = {
+    id, patCode: input.patCode.toUpperCase(), testType: input.testType, phc: input.phc,
+    collectedAt: ts, collector: actor, status: 'COLLECTED', sealIntact: true,
+    holder: actor, courier: null, receivedBy: null, assignedLab: input.assignedLab || 'District Lab',
+    volumeMl: volume, coldPackOk: true, preSealConfirmed: true,
+    tempReadings: [{ t: ts, temp, by: actor, note: 'at packing' }],
+    excursion: !inTempRange(temp), result: null, resultHash: null,
+    authorisedBy: null, authorisedAt: null, qc: null,
+    dispatchedAt: null, receivedAt: null, delays: [], recollectionOf: input.recollectionOf || null,
+    pendingOtpHash: null, pendingOtpCounter: null, handoffStage: 0, // 0 none, 1 collector→courier, 2 courier→lab
+  };
+  state.specimens.unshift(s);
+  appendEvent(state, { specimenId: id, type: 'COLLECTED', actor, role, ts,
+    payload: `${input.testType} · ${input.phc} · ${volume}mL (min ${minVol}) · cold pack ✓ · pack ${temp}°C · seal intact · patient ${s.patCode}${s.recollectionOf ? ` · RECOLLECTION of ${s.recollectionOf}` : ''} · → ${s.assignedLab}` });
+  return { state, specimen: s };
+}
+
+/* ---------- 2-party offline OTP handoff ---------- */
+export function generateOtp(stateIn, id, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  // Stage determined by current status, and by who may release the specimen.
+  if (s.status === 'COLLECTED') requireRole(role, ['collector'], 'Releasing a handoff OTP');
+  else if (s.status === 'WITH_COURIER') requireRole(role, ['courier'], 'Releasing the lab handoff OTP');
+  else throw new Error(`No handoff can be started from status ${s.status}.`);
+  if (!s.preSealConfirmed) throw new Error('Pre-seal volume/cold-pack check not yet confirmed for this (recollected) specimen — the PHC collector must confirm it first.');
+  s.handoffStage = s.status === 'COLLECTED' ? 1 : 2;
+  const secret = handoffSecretBytes(id, s.handoffStage);
+  const counter = totpCounter();
+  const otp = hotpCode(secret, counter);
+  s.pendingOtpHash = sha256Hex(`${id}:${otp}`);
+  s.pendingOtpCounter = counter;
+  appendEvent(state, { specimenId: id, type: 'OTP_ISSUED', actor, role,
+    payload: `Handoff stage ${s.handoffStage} TOTP issued (counter ${counter}, valid ±1×30s window; hash ${s.pendingOtpHash.slice(0,10)}…)`,
+    otpHash: s.pendingOtpHash });
+  return { state, otp, counter, expiresAt: new Date((counter + 2) * 30000).toISOString() };
+}
+
+// Receiver-side local TOTP verification: recompute ±1 windows from the shared
+// route secret. Returns 'ok' | 'expired' (matches ±2..5) | 'wrong'.
+export function verifyTotp(specimenId, stage, codeInput, timeMs = Date.now()) {
+  const code = String(codeInput || '').trim();
+  if (!/^\d{6}$/.test(code)) return 'wrong';
+  const secret = handoffSecretBytes(specimenId, stage);
+  const now = totpCounter(timeMs);
+  for (const d of [-1, 0, 1]) if (hotpCode(secret, now + d) === code) return 'ok';
+  for (const d of [-5,-4,-3,-2,2,3,4,5]) if (now + d >= 0 && hotpCode(secret, now + d) === code) return 'expired';
+  return 'wrong';
+}
+
+export function acceptHandoff(stateIn, id, otpInput, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  const stage = s.handoffStage;
+  if (!stage) throw new Error('No handoff is awaiting acceptance for this specimen.');
+  if (stage === 1) requireRole(role, ['courier'], 'Accepting a specimen from the PHC');
+  else requireRole(role, ['labtech'], 'Receiving a specimen at the lab');
+  const verdict = verifyTotp(id, stage, otpInput);
+  if (verdict !== 'ok') {
+    appendEvent(state, { specimenId: id, type: verdict === 'expired' ? 'OTP_EXPIRED' : 'OTP_REJECTED', actor, role,
+      payload: `${verdict === 'expired' ? 'Expired TOTP' : 'Wrong TOTP'} at handoff stage ${stage} — attempt logged (ghost-transfer blocked)` });
+    state.ghostAttempts += 1;
+    const e = new Error(verdict === 'expired'
+      ? 'That OTP has expired (30-second TOTP window, ±1 window tolerance for clock drift). Ask the sender to issue a fresh code.'
+      : 'OTP does not match. Handoff refused and the attempt was written to the ledger.'); e.state = state; throw e;
+  }
+  s.pendingOtpHash = null; s.pendingOtpCounter = null;
+  const tsNow = new Date().toISOString();
+  if (stage === 1) { s.status = 'WITH_COURIER'; s.courier = actor; s.holder = actor; s.handoffStage = 0; s.dispatchedAt = tsNow;
+    appendEvent(state, { specimenId: id, type: 'HANDOFF_TO_COURIER', actor, role, payload: `2-party TOTP handoff verified · dispatched, now with ${actor} · → ${s.assignedLab}` }); }
+  else { s.status = 'RECEIVED'; s.receivedBy = actor; s.holder = actor; s.handoffStage = 0; s.receivedAt = tsNow;
+    appendEvent(state, { specimenId: id, type: 'RECEIVED_AT_LAB', actor, role, payload: `Lab receipt verified (TOTP) · received by ${actor} at ${s.assignedLab}` }); }
+  return state;
+}
+
+/* ---------- cold chain ---------- */
+export function recordTemp(stateIn, id, tempInput, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  requireRole(role, ['collector','courier','labtech'], 'Recording a temperature');
+  const temp = Number(tempInput);
+  if (!Number.isFinite(temp)) throw new Error('Enter a temperature number.');
+  const ts = new Date().toISOString();
+  s.tempReadings.push({ t: ts, temp, by: actor, note: 'transit/lab reading' });
+  const bad = !inTempRange(temp);
+  if (bad) s.excursion = true;
+  appendEvent(state, { specimenId: id, type: bad ? 'TEMP_EXCURSION' : 'TEMP_OK', actor, role, ts,
+    payload: `${temp}°C ${bad ? `— OUTSIDE 2–8°C cold chain! Specimen flagged` : '— within 2–8°C'}` });
+  return state;
+}
+
+/* ---------- courier delay / breach reporting (location ≠ proof) ---------- */
+export function reportDelay(stateIn, id, { reason, landmark } = {}, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  requireRole(role, ['courier'], 'Reporting a transit delay/breach');
+  if (s.status !== 'WITH_COURIER') throw new Error(`Delay can only be reported while in transit (current: ${s.status}).`);
+  if (!DELAY_REASONS.includes(reason)) throw new Error('Pick a delay reason.');
+  const ts = new Date().toISOString();
+  s.delays.push({ t: ts, reason, landmark: landmark || '', by: actor });
+  appendEvent(state, { specimenId: id, type: 'DELAY_REPORTED', actor, role, ts,
+    payload: `${reason}${landmark ? ` near ${landmark}` : ''} · location noted for context only — custody is proven by TOTP+chain, not GPS` });
+  return state;
+}
+
+/* ---------- lab QC gate: accept (→ testing) or reject with reason ---------- */
+export function qcAccept(stateIn, id, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  requireRole(role, ['labtech'], 'QC-accepting a specimen');
+  if (s.status !== 'RECEIVED') throw new Error(`QC requires a received specimen (current: ${s.status}).`);
+  s.qc = { result: 'ACCEPT', reason: '', by: actor, at: new Date().toISOString() };
+  s.status = 'QC_ACCEPTED';
+  appendEvent(state, { specimenId: id, type: 'QC_ACCEPTED', actor, role,
+    payload: `Lab QC passed (volume ${s.volumeMl ?? '?'}mL, seal ${s.sealIntact ? 'intact' : 'BROKEN'}, ${s.excursion ? '⚠ excursion on record — authorisation gate will still apply' : 'cold chain within 2–8°C'}) · released to testing` });
+  return state;
+}
+export function qcReject(stateIn, id, reason, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  requireRole(role, ['labtech'], 'QC-rejecting a specimen');
+  if (!QC_REJECT_REASONS.includes(reason)) throw new Error('Pick a QC rejection reason (fixed taxonomy — auditable metrics).');
+  if (s.status !== 'RECEIVED' && s.status !== 'QC_ACCEPTED') throw new Error(`QC rejection requires a received specimen (current: ${s.status}).`);
+  s.qc = { result: 'REJECT', reason, by: actor, at: new Date().toISOString() };
+  s.status = 'REJECTED'; // terminal: structurally blocks testing/authorisation/patient release
+  appendEvent(state, { specimenId: id, type: 'QC_REJECTED', actor, role,
+    payload: `REJECTED at lab QC — ${reason}. No report can ever be issued for ${id}; supervising clinician to order recollection.` });
+  return state;
+}
+
+/* ---------- supervisor exceptions: recollection + reassignment ---------- */
+export function confirmPreSeal(stateIn, id, volumeMl, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  requireRole(role, ['collector'], 'Confirming the pre-seal check');
+  const minVol = MIN_VOLUME_ML[s.testType];
+  const v = Number(volumeMl);
+  if (!Number.isFinite(v) || v < minVol) throw new Error(`Recollected volume ${volumeMl}mL is below the ${minVol}mL minimum for ${s.testType} — do not seal/dispatch.`);
+  s.volumeMl = v; s.coldPackOk = true; s.preSealConfirmed = true;
+  appendEvent(state, { specimenId: id, type: 'PRESEAL_CONFIRMED', actor, role,
+    payload: `Pre-seal check confirmed at re-collection: ${v}mL ≥ ${minVol}mL · conditioned cold pack · seal applied` });
+  return state;
+}
+
+export function orderRecollection(stateIn, id, actor, role) {
+  const state = clone(stateIn);
+  const old = getSpecimen(state, id);
+  requireRole(role, ['supervisor'], 'Ordering a recollection');
+  const eligible = old.status === 'REJECTED' || old.status === 'QUARANTINED' || old.excursion;
+  if (!eligible) throw new Error(`Recollection can only be ordered for a rejected/quarantined/excursion specimen (current: ${old.status}).`);
+  appendEvent(state, { specimenId: id, type: 'RECOLLECTION_ORDERED', actor, role,
+    payload: `Supervising clinician ordered recollection after ${old.qc?.result === 'REJECT' ? `QC rejection (${old.qc.reason})` : old.excursion ? 'cold-chain excursion' : old.status}` });
+  if (old.status !== 'REJECTED') old.status = 'QUARANTINED';
+  const newId = specimenIdFor(state.nextSeq++);
+  const ts = new Date().toISOString();
+  const fresh = {
+    id: newId, patCode: old.patCode, testType: old.testType, phc: old.phc,
+    collectedAt: ts, collector: old.collector, status: 'COLLECTED', sealIntact: true,
+    holder: old.collector, courier: null, receivedBy: null, assignedLab: old.assignedLab,
+    volumeMl: null, coldPackOk: false, preSealConfirmed: false, // PHC must confirm before dispatch
+    tempReadings: [], excursion: false, result: null, resultHash: null,
+    authorisedBy: null, authorisedAt: null, qc: null,
+    dispatchedAt: null, receivedAt: null, delays: [], recollectionOf: id,
+    pendingOtpHash: null, pendingOtpCounter: null, handoffStage: 0,
+  };
+  state.specimens.unshift(fresh);
+  appendEvent(state, { specimenId: newId, type: 'COLLECTED', actor, role, ts,
+    payload: `RECOLLECTION of ${id} · ${fresh.testType} · ${fresh.phc} · awaiting PHC pre-seal volume/cold-pack confirmation · patient ${fresh.patCode} · → ${fresh.assignedLab}` });
+  return { state, specimen: fresh, supersededId: id };
+}
+
+export function reassign(stateIn, id, { toLab, toCourier } = {}, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  requireRole(role, ['supervisor'], 'Reassigning a specimen');
+  if (['AUTHORISED','REJECTED','QUARANTINED','RESULT_LOCKED'].includes(s.status)) throw new Error(`A ${s.status} specimen cannot be reassigned — recollection is the exception path.`);
+  const changes = [];
+  if (toLab && LABS.includes(toLab) && toLab !== s.assignedLab) { changes.push(`lab ${s.assignedLab} → ${toLab}`); s.assignedLab = toLab; }
+  if (toCourier && toCourier.trim() && toCourier.trim() !== s.courier) { changes.push(`courier → ${toCourier.trim()}`); s.courier = toCourier.trim(); s.holder = toCourier.trim(); }
+  if (!changes.length) throw new Error('Nothing changed — pick a different lab or enter a new courier.');
+  appendEvent(state, { specimenId: id, type: 'REASSIGNED', actor, role, payload: `Supervising clinician reassigned: ${changes.join(' · ')}` });
+  return state;
+}
+
+/* ---------- locked result + authorisation ---------- */
+export function enterResult(stateIn, id, resultText, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  requireRole(role, ['labtech'], 'Entering a result');
+  if (s.status === 'REJECTED') throw new Error(`REJECTED specimens structurally cannot be tested — QC rejection (${s.qc?.reason}) is terminal. Order recollection instead.`);
+  if (s.status !== 'QC_ACCEPTED') throw new Error(`Results can only be entered after lab receipt AND QC acceptance (current: ${s.status}).`);
+  if (!String(resultText || '').trim()) throw new Error('Result text is required.');
+  const prev = state.ledger.length ? state.ledger[state.ledger.length-1].hash : GENESIS;
+  s.result = String(resultText).trim();
+  s.resultHash = sha256Hex(`${id}|${s.result}|${prev}`);
+  s.status = 'RESULT_LOCKED';
+  appendEvent(state, { specimenId: id, type: 'RESULT_LOCKED', actor, role,
+    payload: `Result locked (edit-proof hash ${s.resultHash.slice(0,10)}…) — awaiting pathologist authorisation` });
+  return state;
+}
+
+export function authorise(stateIn, id, actor, role) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  try { requireRole(role, ['pathologist'], 'Authorising a report'); }
+  catch (e) { state.ghostAttempts += 1; e.state = state; throw e; }
+  if (s.status !== 'RESULT_LOCKED') throw new Error(`Only a locked result can be authorised (current: ${s.status}).`);
+  if (s.qc?.result === 'REJECT') throw new Error('QC-rejected specimen — authorisation structurally blocked.');
+  if (s.excursion) throw new Error('Cold-chain excursion recorded — authorisation blocked. Quarantine for recollection instead.');
+  if (!s.sealIntact) throw new Error('Seal broken — authorisation blocked.');
+  s.status = 'AUTHORISED'; s.authorisedBy = actor; s.authorisedAt = new Date().toISOString();
+  appendEvent(state, { specimenId: id, type: 'REPORT_AUTHORISED', actor, role,
+    payload: `Report authorised by ${actor} · result hash ${s.resultHash.slice(0,10)}… now releasable to patient` });
+  return state;
+}
+
+export function quarantine(stateIn, id, actor, role, reason) {
+  const state = clone(stateIn);
+  const s = getSpecimen(state, id);
+  requireRole(role, ['labtech','auditor','pathologist','supervisor'], 'Quarantining a specimen');
+  s.status = 'QUARANTINED';
+  appendEvent(state, { specimenId: id, type: 'QUARANTINED', actor, role,
+    payload: `Quarantined for recollection — ${reason || 'integrity failure'}` });
+  return state;
+}
+
+/* ---------- offline sync + verification + reconciliation ---------- */
+/** Canonical order is hash-chain order (seq), NEVER device timestamps or network arrival.
+ *  Duplicates (same event hash received twice — e.g. courier + PHC both sync it) are dropped. */
+export function reconcile(stateIn) {
+  const state = clone(stateIn);
+  const seen = new Set(); let removed = 0;
+  state.ledger = state.ledger.filter(ev => { if (seen.has(ev.hash)) { removed++; return false; } seen.add(ev.hash); return true; });
+  state.ledger.forEach((ev, i) => { ev.seq = i + 1; });
+  return { state, removed };
+}
+export function syncNow(stateIn) {
+  const { state, removed } = reconcile(stateIn);
+  let n = 0;
+  for (const ev of state.ledger) if (ev.sync === 'pending') { ev.sync = 'synced'; n++; }
+  return { state, synced: n, duplicatesRemoved: removed };
+}
+/** Auditor demo: a duplicate sync packet (same event, same hash) arriving twice. */
+export function simulateDuplicate(stateIn) {
+  const state = clone(stateIn);
+  const last = state.ledger[state.ledger.length - 1];
+  if (last) state.ledger.push({ ...last });
+  return state;
+}
+/** Device clocks on shared phones drift: list entries whose timestamp goes backwards in chain order. */
+export function clockSkewReport(ledger) {
+  const out = [];
+  for (let i = 1; i < ledger.length; i++)
+    if (ledger[i].ts < ledger[i-1].ts) out.push({ seq: ledger[i].seq, specimenId: ledger[i].specimenId, type: ledger[i].type, ts: ledger[i].ts, prevTs: ledger[i-1].ts });
+  return out;
+}
+const hoursBetween = (a, b) => (new Date(b) - new Date(a)) / 3600e3;
+export function isStuck(s, now = Date.now()) {
+  const t = new Date(now).toISOString();
+  if (s.status === 'WITH_COURIER' && hoursBetween(s.dispatchedAt || s.collectedAt, t) > STUCK_COURIER_HOURS) return `dispatched ${Math.round(hoursBetween(s.dispatchedAt || s.collectedAt, t))}h ago, never acknowledged by lab`;
+  if (s.status === 'COLLECTED' && !s.recollectionOf && hoursBetween(s.collectedAt, t) > STUCK_PICKUP_HOURS) return `collected ${Math.round(hoursBetween(s.collectedAt, t))}h ago, never picked up`;
+  return null;
+}
+export function exceptionList(state, now = Date.now()) {
+  return state.specimens.filter(s => s.excursion || s.status === 'REJECTED' || s.status === 'QUARANTINED' || s.delays?.length || isStuck(s, now));
+}
+/** District Admin metrics — derived only from ledger/specimen facts, no manual registers. */
+export function metrics(state, now = Date.now()) {
+  const specs = state.specimens;
+  const received = specs.filter(s => s.receivedAt);
+  const transit = received.map(s => hoursBetween(s.collectedAt, s.receivedAt)).filter(Number.isFinite);
+  const withinSla = transit.filter(h => h <= SLA_HOURS).length;
+  const byReason = {}, byPhc = {};
+  for (const s of specs) {
+    if (s.qc?.result === 'REJECT') byReason[s.qc.reason] = (byReason[s.qc.reason] || 0) + 1;
+    byPhc[s.phc] = byPhc[s.phc] || { total: 0, rejected: 0, excursion: 0 };
+    byPhc[s.phc].total++;
+    if (s.qc?.result === 'REJECT') byPhc[s.phc].rejected++;
+    if (s.excursion) byPhc[s.phc].excursion++;
+  }
+  return {
+    total: specs.length,
+    received: received.length,
+    avgTransitH: transit.length ? transit.reduce((a,b)=>a+b,0)/transit.length : null,
+    slaPct: received.length ? Math.round(100 * withinSla / received.length) : null,
+    rejectionRate: specs.length ? Math.round(100 * specs.filter(s=>s.qc?.result==='REJECT').length / specs.length) : 0,
+    excursionRate: specs.length ? Math.round(100 * specs.filter(s=>s.excursion).length / specs.length) : 0,
+    stuck: specs.map(s => ({ specimen: s, why: isStuck(s, now) })).filter(x => x.why),
+    byReason, byPhc,
+    clockSkew: clockSkewReport(state.ledger),
+  };
+}
+/** Structural report-release gate — the single predicate patientLookup depends on. */
+export const canReleaseReport = s => !!s && s.status === 'AUTHORISED' && s.qc?.result !== 'REJECT' && !!s.resultHash;
+
+export function verifyChain(ledger) {
+  let prev = GENESIS;
+  for (const ev of ledger) {
+    if (ev.prevHash !== prev) return { ok: false, atSeq: ev.seq, reason: `prevHash mismatch at seq ${ev.seq}` };
+    if (hashEvent(ev) !== ev.hash) return { ok: false, atSeq: ev.seq, reason: `hash mismatch at seq ${ev.seq} (${ev.type}) — record was altered after writing` };
+    prev = ev.hash;
+  }
+  return { ok: true, count: ledger.length };
+}
+
+/** Auditor demo tool: alter a past event WITHOUT re-hashing, to prove tamper evidence. */
+export function simulateTamper(stateIn) {
+  const state = clone(stateIn);
+  const ev = [...state.ledger].reverse().find(e => e.type === 'RESULT_LOCKED') || state.ledger[state.ledger.length - 1];
+  if (!ev) return state;
+  ev.payload = ev.payload.replace(/…$/, '') + ' · [EDITED AFTER THE FACT]';
+  return state;
+}
+
+/* ---------- seed (built through the same transitions, offline) ---------- */
+export function seedState() {
+  let st = { ...emptyState(), nextSeq: 408, online: true };
+  const at = (hAgo) => new Date(Date.now() - hAgo * 3600e3).toISOString();
+  const mk = (input, hoursAgo, tempAtPacking) => {
+    const r = createSpecimen(st, { ...input, packTemp: String(tempAtPacking), sealIntact: true, coldPackOk: true, volumeMl: MIN_VOLUME_ML[input.testType] + 1 },
+      ROLES.collector.actor, 'collector');
+    st = r.state;
+    // back-date the COLLECTED event for a realistic timeline
+    const ev = st.ledger.find(e => e.type === 'COLLECTED' && e.specimenId === r.specimen.id);
+    ev.ts = at(hoursAgo); ev.hash = hashEvent(ev);
+    const sp = st.specimens.find(x => x.id === r.specimen.id);
+    sp.collectedAt = at(hoursAgo); sp.tempReadings[0].t = at(hoursAgo);
+    return r.specimen.id;
+  };
+  // BC-00408 — fully authorised (the hero specimen story)
+  const a = mk({ patCode:'PAT-2214', testType:'Complete Blood Count', phc:'Rampur PHC' }, 30, 4.1);
+  let o = generateOtp(st, a, ROLES.collector.actor, 'collector'); st = o.state;
+  st = acceptHandoff(st, a, o.otp, ROLES.courier.actor, 'courier');
+  st = recordTemp(st, a, 4.2, ROLES.courier.actor, 'courier');
+  o = generateOtp(st, a, ROLES.courier.actor, 'courier'); st = o.state;
+  st = acceptHandoff(st, a, o.otp, ROLES.labtech.actor, 'labtech');
+  st = qcAccept(st, a, ROLES.labtech.actor, 'labtech');
+  st = enterResult(st, a, 'Hb 11.8 g/dL · WBC 6,400/µL · Platelets 2,10,000/µL — within reference range', ROLES.labtech.actor, 'labtech');
+  st = authorise(st, a, ROLES.pathologist.actor, 'pathologist');
+  { const sp = st.specimens.find(x => x.id === a); sp.dispatchedAt = at(28); sp.receivedAt = at(26); } // ~4h transit, inside 24h SLA
+  // BC-00409 — dispatched 7h ago, never acknowledged by lab → STUCK (Failure 2 made visible)
+  const b = mk({ patCode:'PAT-1987', testType:'Malaria Smear + RDT', phc:'Kusumpur PHC' }, 8, 5.0);
+  o = generateOtp(st, b, ROLES.collector.actor, 'collector'); st = o.state;
+  st = acceptHandoff(st, b, o.otp, ROLES.courier.actor, 'courier');
+  st = recordTemp(st, b, 6.1, ROLES.courier.actor, 'courier');
+  { const sp = st.specimens.find(x => x.id === b); sp.dispatchedAt = at(7); }
+  // BC-00410 — collected, awaiting courier pickup
+  mk({ patCode:'PAT-2301', testType:'Sputum AFB', phc:'Dharampur CHC' }, 2, 3.8);
+  // BC-00411 — temperature excursion in transit (must never be authorised)
+  const d = mk({ patCode:'PAT-1755', testType:'Serum Biochemistry', phc:'Belkheda PHC' }, 9, 4.4);
+  o = generateOtp(st, d, ROLES.collector.actor, 'collector'); st = o.state;
+  st = acceptHandoff(st, d, o.otp, ROLES.courier.actor, 'courier');
+  st = recordTemp(st, d, 11.3, ROLES.courier.actor, 'courier'); // box left in sun
+  return st;
+}
+
+export function patientLookup(state, id, patCode) {
+  const s = state.specimens.find(x => x.id.toUpperCase() === String(id||'').trim().toUpperCase());
+  if (!s) return { found: false, reason: 'No specimen with that barcode exists in the ledger.' };
+  if (s.patCode.toUpperCase() !== String(patCode||'').trim().toUpperCase())
+    return { found: false, reason: 'Patient code does not match this barcode.' };
+  if (s.status === 'REJECTED')
+    return { found: true, authorised: false, specimen: s, reason: `REJECTED at lab QC (${s.qc?.reason || 'reason recorded'}) — no report exists or ever will for this barcode. A fresh recollection tube (linked in the chain) is required; treat any "completed/tested" claim for ${s.id} as false.` };
+  if (!canReleaseReport(s))
+    return { found: true, authorised: false, specimen: s, reason: `Status is ${s.status} — no authorised report exists yet. Anything else claiming to be this report is not verifiable.` };
+  return { found: true, authorised: true, specimen: s };
+}

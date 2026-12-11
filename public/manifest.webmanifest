@@ -1,0 +1,13 @@
+{
+  "name": "sample_setu",
+  "short_name": "sample_setu",
+  "description": "Offline-first diagnostic specimen integrity — PHC to lab hash-chained custody.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#0F766E",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
