@@ -7,7 +7,7 @@ import * as D from '../lib/domain.js';
 import { shortHash } from '../lib/sha256.js';
 
 const ROLE_TIERS = { collector:'Field', courier:'Field', labtech:'Verification', pathologist:'Verification', supervisor:'Oversight', auditor:'Oversight' };
-const qrFor = (spec, ledger) => qrPayloadFor({ id: spec.id, patCode: spec.patCode, stage: nextHandoffStage(spec), counter: spec.pendingOtpCounter ?? D.totpCounter(), prevHash: ledger.length ? ledger[ledger.length-1].hash : D.GENESIS });
+const qrFor = (spec, ledger, signKey = null) => qrPayloadFor({ id: spec.id, patCode: spec.patCode, stage: nextHandoffStage(spec), counter: spec.pendingOtpCounter ?? D.totpCounter(), prevHash: ledger.length ? ledger[ledger.length-1].hash : D.GENESIS, signKey });
 const fmt = ts => new Date(ts).toLocaleString(undefined, { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
 
 export default function Dashboard({ goHome }) {
@@ -29,6 +29,8 @@ export default function Dashboard({ goHome }) {
   const [pvOut, setPvOut] = useState(null);
   const [chainReport, setChainReport] = useState(null);
   const [printSpec, setPrintSpec] = useState(null);
+  const [showLogin, setShowLogin] = useState(false);
+  const [loginForm, setLoginForm] = useState({ email: '', password: '' });
 
   const act = (fn) => { try { fn(); } catch { /* message already shown */ } };
 
@@ -52,13 +54,25 @@ export default function Dashboard({ goHome }) {
       <main className="dash">
         <div className="dash-top">
           <div>
-            <div className="small muted" style={{fontWeight:700}}>ACTING ROLE (one device, six hats — switch to feel the gates)</div>
+            <div className="small muted" style={{fontWeight:700}}>AUTHENTICATED ACCOUNT — 1-click demo sign-in (real /api/auth/login when the API is up; offline fallback otherwise)</div>
             <div className="role-switch" style={{marginTop:6}}>
               {Object.entries(D.ROLES).map(([k,v]) => (
-                <button key={k} className={`role-btn${state.role===k?' active':''}`} onClick={() => S.setRole(k)}>{v.label}<span className={`tier-badge tier-${ROLE_TIERS[k].toLowerCase()}`}>{ROLE_TIERS[k]}</span></button>
+                <button key={k} className={`role-btn${state.role===k?' active':''}`} data-testid={`demo-login-${k}`} onClick={() => S.demoLogin(k)}>{v.label}<span className={`tier-badge tier-${ROLE_TIERS[k].toLowerCase()}`}>{ROLE_TIERS[k]}</span></button>
               ))}
             </div>
-            <div className="small muted" style={{marginTop:5}}>Signed in as <strong>{D.ROLES[state.role].actor}</strong> · {D.ROLES[state.role].home}</div>
+            <div className="small muted" style={{marginTop:5}}>
+              Signed in as <strong>{D.ROLES[state.role].actor}</strong> · {D.ROLES[state.role].home}
+              {S.auth?.user && <> · <strong>{S.auth.user.email}</strong> · {S.auth.user.role} @ {S.auth.user.facility_id} · device <span className="hash-mono">{S.auth.deviceId}</span>{S.auth.offline ? ' (offline demo session)' : ' (provisioned)'}{' '}
+              <button className="btn btn-outline btn-sm" data-testid="sign-out-btn" onClick={() => S.signOut()}>Sign out</button></>}
+              {' '}<button className="btn btn-outline btn-sm" data-testid="email-login-btn" onClick={() => setShowLogin(s => !s)}>Email sign-in</button>
+            </div>
+            {showLogin && (
+              <form className="inline-form" style={{marginTop:8}} onSubmit={async e => { e.preventDefault(); if (await S.loginWith(loginForm.email, loginForm.password)) setShowLogin(false); }}>
+                <label className="field"><span>Email</span><input data-testid="login-email" type="email" value={loginForm.email} onChange={e => setLoginForm({ ...loginForm, email: e.target.value })} required /></label>
+                <label className="field"><span>Password</span><input data-testid="login-password" type="password" value={loginForm.password} onChange={e => setLoginForm({ ...loginForm, password: e.target.value })} required /></label>
+                <button className="btn btn-teal" type="submit">Sign in</button>
+              </form>
+            )}
           </div>
           <div style={{marginLeft:'auto',display:'flex',gap:10,flexWrap:'wrap'}}>
             <button className="online-toggle" onClick={() => S.setOnline(!state.online)} title="Simulate losing/gaining connectivity">
@@ -116,7 +130,7 @@ export default function Dashboard({ goHome }) {
               <p className="small">Each registered specimen gets a label like this. The QR payload carries the specimen ID, patient code, test and current chain head — checkable at any desk, online or not.</p>
               {spec ? <div className="label-card">
                 <div style={{display:'flex',justifyContent:'center',gap:18,alignItems:'center',flexWrap:'wrap'}}>
-                  <RealQR payload={qrFor(spec, state.ledger)} size={86} label={`Handoff QR for ${spec.id}`}/>
+                  <RealQR payload={qrFor(spec, state.ledger, S.auth?.secretHex)} size={86} label={`Handoff QR for ${spec.id}`}/>
                   <div style={{textAlign:'left'}}><RealBarcode text={spec.id} height={40}/><div className="hash-mono" style={{fontWeight:800,marginTop:4}}>{spec.id} · {spec.patCode}</div></div>
                 </div>
                 <div className="small muted" style={{marginTop:8}}>Latest specimen: {spec.id} — {spec.testType} · {spec.phc}</div>
@@ -182,7 +196,12 @@ export default function Dashboard({ goHome }) {
 
         {tab === 'verify' && (
           <div className="grid2">
-            <form className="panel" onSubmit={e => { e.preventDefault(); setPvOut(D.patientLookup(state, pv.id, pv.code)); }}>
+            <form className="panel" onSubmit={async e => { e.preventDefault();
+              const local = D.patientLookup(state, pv.id, pv.code);
+              const remote = await S.patientLookupRemote(pv.id, pv.code);
+              if (remote && !remote.notFound) setPvOut({ found: true, authorised: remote.released, specimen: local.specimen || { id: remote.specimen_id }, reason: remote.message, report: remote.report });
+              else setPvOut(local);
+            }}>
               <h3>Patient / PHC report verification</h3>
               <p className="small">Anti-ghost-report check: a result is shown <strong>only</strong> if the specimen completed the full custody chain and was authorised by the pathologist. Try <span className="hash-mono">BC-00408 / PAT-2214</span> (authorised) vs <span className="hash-mono">BC-00409 / PAT-1987</span> (still in transit).</p>
               <label className="field"><span>Specimen barcode ID</span><input value={pv.id} onChange={e=>setPv({...pv,id:e.target.value})} required/></label>
@@ -197,8 +216,8 @@ export default function Dashboard({ goHome }) {
               {pvOut && pvOut.authorised && <div>
                 <div className="msg ok">✓ Authorised report found for {pvOut.specimen.id}.</div>
                 <p><strong>{pvOut.specimen.testType}</strong> · {pvOut.specimen.phc}</p>
-                <p style={{fontSize:17}}>{pvOut.specimen.result}</p>
-                <p className="small muted">Authorised by {pvOut.specimen.authorisedBy} · {fmt(pvOut.specimen.authorisedAt)}<br/>Result lock hash: <span className="hash-mono">{pvOut.specimen.resultHash}</span></p>
+                <p style={{fontSize:17}}>{pvOut.report?.result_text ?? pvOut.specimen.result}</p>
+                <p className="small muted">Authorised by {pvOut.specimen.authorisedBy || pvOut.report?.authorised_by} · {pvOut.specimen.authorisedAt ? fmt(pvOut.specimen.authorisedAt) : pvOut.report?.authorised_at}<br/>Result lock hash: <span className="hash-mono">{pvOut.report?.result_hash || pvOut.specimen.resultHash}</span></p>
               </div>}
             </div>
           </div>
@@ -261,6 +280,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
   const [scanOpen, setScanOpen] = useState(false);
   const [scanOk, setScanOk] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [twoFa, setTwoFa] = useState('');
   const events = allEvents.filter(e => e.specimenId === spec.id);
   const issues = [];
   if (spec.excursion) issues.push('Cold-chain excursion on record — authorisation is permanently blocked; the Supervising Clinician can order recollection.');
@@ -283,21 +303,21 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
         </div>
         <div className="custody-pass-grid">
           <div className="custody-qr">
-            <RealQR payload={qrFor(spec, allEvents)} size={104} label={`Handoff QR for ${spec.id}`}/>
+            <RealQR payload={qrFor(spec, allEvents, S.auth?.secretHex)} size={104} label={`Handoff QR for ${spec.id}`}/>
             <span className="small muted">Signed handoff QR</span>
           </div>
           <div className="custody-barcode">
             <RealBarcode text={spec.id} height={52}/>
             <div className="hash-mono" style={{fontWeight:800,marginTop:6}}>{spec.id} · {spec.patCode} · {spec.testType}</div>
             <button className="btn btn-outline btn-sm" data-testid="copy-payload-btn" style={{marginTop:10}}
-              onClick={async () => { try { await navigator.clipboard.writeText(qrFor(spec, allEvents)); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { setCopied('failed'); setTimeout(() => setCopied(false), 2000); } }}>
+              onClick={async () => { try { await navigator.clipboard.writeText(qrFor(spec, allEvents, S.auth?.secretHex)); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { setCopied('failed'); setTimeout(() => setCopied(false), 2000); } }}>
               {copied === true ? '✓ Payload copied' : copied === 'failed' ? 'Copy failed — use Inspect below' : '⧉ Copy Payload'}
             </button>
           </div>
         </div>
         <details className="payload-details">
           <summary>Inspect Signed Payload</summary>
-          <div className="hash-mono payload-json">{qrFor(spec, allEvents)}</div>
+          <div className="hash-mono payload-json">{qrFor(spec, allEvents, S.auth?.secretHex)}</div>
           <div className="small muted" style={{marginTop:6}}>Signed JSON the QR encodes: specimen · stage · TOTP counter · chain-head prefix · patient code · HMAC signature — verified locally on scan.</div>
         </details>
       </div>
@@ -348,7 +368,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
             <button className="btn btn-teal" type="submit">Verify &amp; accept custody</button>
             <button type="button" className="btn btn-outline" data-testid="scan-qr-btn" onClick={() => setScanOpen(true)}>📷 Scan QR / Paste Payload</button>
           </form>
-          <ScannerModal open={scanOpen} expectedStage={spec.handoffStage} onClose={() => setScanOpen(false)}
+          <ScannerModal open={scanOpen} expectedStage={spec.handoffStage} signKey={S.auth?.secretHex} onClose={() => setScanOpen(false)}
             onVerified={(text, a) => { if (a.payload.id !== spec.id && onSelectSpecimen) onSelectSpecimen(a.payload.id); setScanOk(a); }} /></div>
       )}
       {['WITH_COURIER','RECEIVED'].includes(spec.status) && (
@@ -404,8 +424,10 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
         <div className="action-box"><h4>Result locked — awaiting authorisation</h4>
           <p style={{color:'var(--ink)',fontSize:15}}>{spec.result}</p>
           <p className="small">Lock hash <span className="hash-mono">{shortHash(spec.resultHash,14)}</span>. Only the Authorising Pathologist role can release this report.</p>
+          <label className="field" style={{maxWidth:240}}><span>Pathologist 2FA TOTP code (server-verified on sync)</span>
+            <input data-testid="path-2fa-input" inputMode="numeric" value={twoFa} onChange={e => setTwoFa(e.target.value)} placeholder="6-digit code" /></label>
           <div style={{display:'flex',gap:10,flexWrap:'wrap'}}>
-            <button className="btn btn-teal" onClick={() => act(() => S.authorise(spec.id))}>Authorise report (Pathologist)</button>
+            <button className="btn btn-teal" onClick={() => act(() => S.authorise(spec.id, twoFa))}>Authorise report (Pathologist)</button>
             <button className="btn btn-outline" onClick={() => act(() => S.quarantine(spec.id, 'integrity concern at review'))}>Quarantine instead</button>
           </div></div>
       )}

@@ -1,5 +1,21 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import * as D from './domain.js';
+import { signEventCanonical } from './codes.js';
+import { sha256Hex } from './sha256.js';
+
+export const SERVER_ROLE = { collector: 'PHC_STAFF', courier: 'COURIER', labtech: 'LAB_TECH', pathologist: 'PATHOLOGIST', supervisor: 'SUPERVISOR_MO', auditor: 'DISTRICT_ADMIN' };
+export const DEMO_LOGIN = {
+  collector:   { email: 'asha.verma@dharampur.sample-setu',   user_id: 'u-asha-phc',     facility_id: 'Dharampur CHC' },
+  courier:     { email: 'ravi.kumar@sample-setu',              user_id: 'u-ravi-courier', facility_id: 'COURIER_ROUTE_1' },
+  labtech:     { email: 'meena.joshi@districtlab.sample-setu', user_id: 'u-meena-lab',    facility_id: 'District Lab' },
+  pathologist: { email: 'dr.rao@districtlab.sample-setu',      user_id: 'u-rao-path',     facility_id: 'District Lab' },
+  supervisor:  { email: 'dr.tigga@dharampur.sample-setu',      user_id: 'u-tigga-mo',     facility_id: 'Dharampur CHC' },
+  auditor:     { email: 'k.das@district.sample-setu',          user_id: 'u-das-admin',    facility_id: 'District Quality Cell' },
+};
+const AUTH_KEY = 'sample_setu.auth.v1';
+function loadAuth() {
+  try { const a = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); return a && a.user ? a : null; } catch { return null; }
+}
 
 const KEY = 'sample_setu.v2';
 const Ctx = createContext(null);
@@ -16,6 +32,9 @@ export function StoreProvider({ children }) {
   const [state, setState] = useState(load);
   const [otpSession, setOtpSession] = useState(null); // {specimenId, otp, stage} — shown once after issue
   const [msg, setMsg] = useState(null); // {kind:'err'|'ok'|'info', text}
+  const [auth, setAuthState] = useState(loadAuth);
+  const pendingTotpRef = useRef(null);
+  const setAuth = (a) => { setAuthState(a); try { a ? localStorage.setItem(AUTH_KEY, JSON.stringify(a)) : localStorage.removeItem(AUTH_KEY); } catch {} };
 
   useEffect(() => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {} }, [state]);
 
@@ -43,8 +62,71 @@ export function StoreProvider({ children }) {
       }
     };
     const role = state.role, actor = D.ROLES[role].actor;
+    const performSync = async (st) => {
+      const pending = st.ledger.filter(e => e.sync === 'pending');
+      if (st.online && pending.length) {
+        try {
+          const signedPending = pending.map(e => auth?.secretHex
+            ? { ...e, device_id: auth.deviceId, signature: signEventCanonical(e, auth.secretHex) } : e);
+          const resp = await fetch('/api/sync/events', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(auth?.token ? { Authorization: `Bearer ${auth.token}` } : {}) },
+            body: JSON.stringify({ events: signedPending, totp_2fa_code: pendingTotpRef.current }),
+          });
+          pendingTotpRef.current = null;
+          const body = await resp.json().catch(() => null);
+          if (resp.ok && body) {
+            const hashes = new Set(pending.map(e => e.hash));
+            setState(s => ({ ...s, ledger: s.ledger.map(e => hashes.has(e.hash) ? { ...e, sync: 'synced' } : e) }));
+            setMsg({ kind: 'ok', text: `Server sync: ${body.inserted} event(s) inserted, ${body.duplicates} duplicate(s) already known${body.clockSkewFlags ? `, ${body.clockSkewFlags} clock-skew flag(s)` : ''}. Reconciled by hash-chain order.` });
+            return;
+          }
+          if (body?.rejected?.length) {
+            setMsg({ kind: 'err', text: `Server rejected sync: ${body.rejected.map(r => r.reason).join('; ')} — events kept pending locally.` });
+            return;
+          }
+          throw new Error('unexpected response');
+        } catch { /* backend unreachable → graceful local demo sync below */ }
+      }
+      const out = D.syncNow(st);
+      setState(out.state);
+      setMsg({ kind: 'ok', text: `${out.synced} pending event(s) synced locally (demo mode — backend unreachable)${out.duplicatesRemoved ? `, ${out.duplicatesRemoved} duplicate event(s) dropped by hash` : ''}. Order is hash-chain order, not arrival time.` });
+    };
     return {
-      state, msg, setMsg, otpSession, setOtpSession,
+      state, msg, setMsg, otpSession, setOtpSession, auth,
+      demoLogin: async (feRole) => {
+        const acct = DEMO_LOGIN[feRole];
+        const device_id = `demo-device-${feRole}`;
+        try {
+          const resp = await fetch('/api/auth/login', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: acct.email, password: 'Demo@1234', device_id }),
+          });
+          const body = await resp.json().catch(() => null);
+          if (!resp.ok || !body?.token) throw new Error(body?.error || 'login failed');
+          setAuth({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, offline: false });
+          setMsg({ kind: 'ok', text: `Signed in (server-verified): ${body.user.email} · ${body.user.role} @ ${body.user.facility_id} · device ${body.device.device_id}` });
+        } catch {
+          setAuth({ user: { user_id: acct.user_id, email: acct.email, role: SERVER_ROLE[feRole], facility_id: acct.facility_id, district_id: 'Chhattisgarh' },
+            token: null, deviceId: device_id, secretHex: sha256Hex(`${acct.email}|${device_id}|offline-demo`), offline: true });
+          setMsg({ kind: 'info', text: `API server unreachable — offline demo session for ${acct.email} (local fallback; run 'npm run server' for real JWT + provisioning).` });
+        }
+        setState(s => ({ ...s, role: feRole }));
+      },
+      loginWith: async (email, password) => {
+        const resp = await fetch('/api/auth/login', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password, device_id: `web-${Date.now().toString(36)}` }),
+        }).catch(() => null);
+        const body = resp ? await resp.json().catch(() => null) : null;
+        if (!resp?.ok || !body?.token) { setMsg({ kind: 'err', text: `Sign-in failed: ${body?.error || 'API server unreachable (offline demo accounts use the 1-click buttons).'}` }); return false; }
+        setAuth({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, offline: false });
+        const fe = Object.entries(SERVER_ROLE).find(([, v]) => v === body.user.role)?.[0];
+        if (fe) setState(s => ({ ...s, role: fe }));
+        setMsg({ kind: 'ok', text: `Signed in: ${body.user.email} · ${body.user.role} @ ${body.user.facility_id}` });
+        return true;
+      },
+      signOut: () => { setAuth(null); setMsg({ kind: 'info', text: 'Signed out. Demo sign-in buttons remain available.' }); },
       setRole: r => setState(s => ({ ...s, role: r })),
       setOnline: v => { setState(s => ({ ...s, online: v })); setMsg({ kind: 'info', text: v ? 'You are ONLINE. Pending ledger events can now sync to the district server.' : 'You are OFFLINE (simulated disconnect). Collection, handoff and lab work continue locally; events queue as pending.' }); },
       resetDemo: () => { const s = D.seedState(); setState(s); setOtpSession(null); setMsg({ kind: 'ok', text: 'Demo data reset to the seeded chain (BC-00408…BC-00411).' }); },
@@ -62,13 +144,24 @@ export function StoreProvider({ children }) {
         '2-party handoff verified in the ledger. Custody transferred.'),
       recordTemp: (id, temp) => run(() => D.recordTemp(state, id, temp, actor, role),
         out => { const s = out.specimens.find(x => x.id === id); return s.excursion && !D.inTempRange(Number(temp)) ? `EXCURSION: ${temp}°C is outside 2–8°C. Specimen flagged — it can never be authorised from this state.` : `Temperature ${temp}°C recorded in the custody chain.`; }),
-      enterResult: (id, text) => run(() => D.enterResult(state, id, text, actor, role),
-        'Result locked. It is now edit-proof (hash-chained); only the Authorising Pathologist can release it.'),
-      authorise: (id) => run(() => D.authorise(state, id, actor, role),
-        'Report authorised. The patient can now verify it with barcode + patient code — and only this authorised version.'),
+      enterResult: (id, text) => { const out = run(() => D.enterResult(state, id, text, actor, role),
+        'Result locked. It is now edit-proof (hash-chained); only the Authorising Pathologist can release it.');
+        if (auth?.token && state.online && out) void performSync(out.specimens ? out : out.state); return out; },
+      authorise: (id, totpCode) => { pendingTotpRef.current = totpCode || null; const out = run(() => D.authorise(state, id, actor, role),
+        'Report authorised. The patient can now verify it with barcode + patient code — and only this authorised version.');
+        if (auth?.token && state.online && out) void performSync(out.specimens ? out : out.state); return out; },
+      patientLookupRemote: async (specimenId, patientCode) => {
+        try {
+          const r = await fetch('/api/patient-lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ specimen_id: specimenId, patient_code: patientCode }) });
+          if (r.status === 404) return { notFound: true };
+          if (!r.ok) return null;
+          return await r.json();
+        } catch { return null; } // unreachable → caller falls back to D.patientLookup local gate
+      },
       quarantine: (id, reason) => run(() => D.quarantine(state, id, actor, role, reason),
         'Specimen quarantined for recollection. The failure stays permanently in the ledger.'),
-      sync: () => run(() => D.syncNow(state), out => `${out.synced} pending event(s) synced${out.duplicatesRemoved ? `, ${out.duplicatesRemoved} duplicate event(s) dropped by hash during reconciliation` : ''}. Order is hash-chain order, not arrival time.`),
+      sync: () => performSync(state),
       tamper: () => run(() => D.simulateTamper(state),
         'A past RESULT_LOCKED event was silently edited (auditor simulation). Run “Verify chain” — it must now FAIL at that sequence number.'),
       qcAccept: (id) => run(() => D.qcAccept(state, id, actor, role), 'QC accepted — specimen released to testing. Result entry is now unlocked for the Lab Technician.'),

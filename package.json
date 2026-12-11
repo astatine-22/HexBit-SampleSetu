@@ -7,10 +7,13 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "node --test test/"
+    "test": "node --test --test-concurrency=1 test/",
+    "server": "node server/index.js",
+    "db:schema": "psql postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu -f server/schema.sql"
   },
   "dependencies": {
     "jsqr": "^1.4.0",
+    "pg": "^8.23.1",
     "qrcode-generator": "^2.0.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

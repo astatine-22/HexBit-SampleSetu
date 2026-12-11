@@ -4,7 +4,7 @@ import { assessQrPayload } from '../lib/codes.js';
 import * as D from '../lib/domain.js';
 
 /* ============ Scanner modal: camera (BarcodeDetector/jsQR) + paste payload ============ */
-export function ScannerModal({ open, onClose, expectedStage, onVerified }) {
+export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey = null }) {
   const [paste, setPaste] = useState('');
   const [error, setError] = useState('');
   const [camError, setCamError] = useState('');
@@ -20,7 +20,7 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified }) {
   useEffect(() => () => stopCam(), []);
 
   const assess = (text) => {
-    const a = assessQrPayload(text, { stage: expectedStage });
+    const a = assessQrPayload(text, { stage: expectedStage, signKey });
     if (!a.ok) { setError(a.reason); return; }
     stopCam();
     onVerified(text, a);

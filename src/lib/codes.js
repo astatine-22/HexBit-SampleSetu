@@ -4,7 +4,7 @@
 // src/barcodes/CODE128/constants.js). Any standard scanner/phone app decodes it.
 // QR: qrcode-generator (Kazuhiko Arase, MIT) — real QR matrix, error-correction M.
 import qrcode from 'qrcode-generator';
-import { hmacSha256Bytes, asciiBytes } from './sha256.js';
+import { hmacSha256Bytes, asciiBytes, hexToBytes } from './sha256.js';
 import { ROUTE_KEY_DEMO, totpCounter } from './domain.js';
 
 export const CODE128_B_PATTERNS = [
@@ -60,20 +60,32 @@ export function code128bEncode(text) {
 function qrCanonical({ id, stage, counter, prevHash, patCode }) {
   return ['TS1', id, `S${stage}`, `C${counter}`, String(prevHash || '').slice(0, 16), patCode].join('|');
 }
-function qrSign(canonical) {
-  return Array.from(hmacSha256Bytes(asciiBytes(ROUTE_KEY_DEMO), asciiBytes(canonical)))
+const keyBytesOf = (signKey) => {
+  if (!signKey) return asciiBytes(ROUTE_KEY_DEMO);
+  return /^[0-9a-fA-F]{32,}$/.test(signKey) && signKey.length % 2 === 0 ? hexToBytes(signKey) : asciiBytes(signKey);
+};
+function qrSign(canonical, signKey) {
+  return Array.from(hmacSha256Bytes(keyBytesOf(signKey), asciiBytes(canonical)))
     .map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
 }
-export function qrPayloadFor({ id, patCode, stage = 1, counter = totpCounter(), prevHash = '' }) {
+/** Device signature over a custody event (server recomputes with the
+ *  provisioned device secret). Canonical order == domain.hashEvent's. */
+export function signEventCanonical(ev, secretHex) {
+  const canonical = [ev.specimenId ?? ev.specimen_id, ev.type ?? ev.event_type, ev.actor ?? ev.actor_id,
+    ev.role, ev.ts ?? ev.device_ts, ev.payload, ev.prevHash ?? ev.prev_hash].join('|');
+  return Array.from(hmacSha256Bytes(hexToBytes(secretHex), asciiBytes(canonical)))
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+}
+export function qrPayloadFor({ id, patCode, stage = 1, counter = totpCounter(), prevHash = '', signKey = null }) {
   const base = { v: 1, id, st: stage, ctr: counter, prev: String(prevHash || '').slice(0, 16), pat: patCode };
-  base.sig = qrSign(qrCanonical({ id, stage, counter, prevHash, patCode }));
+  base.sig = qrSign(qrCanonical({ id, stage, counter, prevHash, patCode }), signKey);
   return JSON.stringify(base);
 }
-export function verifyQrPayload(payload) {
+export function verifyQrPayload(payload, signKey = null) {
   try {
     const o = JSON.parse(payload);
     if (o.v !== 1 || !o.id || !o.sig) return { ok: false, reason: 'missing/invalid fields' };
-    const expect = qrSign(qrCanonical({ id: o.id, stage: o.st, counter: o.ctr, prevHash: o.prev, patCode: o.pat }));
+    const expect = qrSign(qrCanonical({ id: o.id, stage: o.st, counter: o.ctr, prevHash: o.prev, patCode: o.pat }), signKey);
     return expect === o.sig
       ? { ok: true, payload: o }
       : { ok: false, reason: 'signature mismatch — payload was not issued by a sample_setu device' };
@@ -84,8 +96,8 @@ export function verifyQrPayload(payload) {
  *  signature → stage binding (replay of a past stage fails) → TOTP-counter
  *  freshness (±1 window, same drift tolerance as the TOTP itself).
  *  Returns {ok, verdict, reason, payload?}. */
-export function assessQrPayload(text, { specimenId = null, stage = null, nowMs = Date.now() } = {}) {
-  const v = verifyQrPayload(text);
+export function assessQrPayload(text, { specimenId = null, stage = null, nowMs = Date.now(), signKey = null } = {}) {
+  const v = verifyQrPayload(text, signKey);
   if (!v.ok) return { ok: false, verdict: 'bad-signature', reason: v.reason };
   const p = v.payload;
   if (stage !== null && p.st !== stage)

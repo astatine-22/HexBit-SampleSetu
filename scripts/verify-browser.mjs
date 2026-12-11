@@ -8,14 +8,24 @@ import { spawn } from 'node:child_process';
 import { verifyQrPayload } from '../src/lib/codes.js';
 
 const EXE = '/home/astatine/.cache/ms-playwright/chromium-1254/chrome-linux64/chrome';
-const BASE = 'http://127.0.0.1:4173';
+// Dedicated port (4199) — never collide with dev/preview servers on 4173/5173.
+// If something already answers there, refuse to run against an unknown server.
+const PORT = process.env.VERIFY_PORT || '4199';
+const BASE = `http://127.0.0.1:${PORT}`;
+try {
+  const probe = await fetch(BASE, { signal: AbortSignal.timeout(800) });
+  console.error(`FAIL  harness port ${PORT} is already bound (HTTP ${probe.status}) — refusing to test against a foreign server. Free it (e.g. kill stale vite preview) or set VERIFY_PORT.`);
+  process.exit(1);
+} catch { /* expected: port free */ }
 let failures = 0;
 const check = (name, cond, extra = '') => {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? ' — ' + extra : ''}`);
   if (!cond) failures++;
 };
 
-const server = spawn('npx', ['vite', 'preview', '--host', '127.0.0.1', '--port', '4173', '--strictPort'], { stdio: 'pipe' });
+// Spawn vite's bin directly (single node process) so server.kill() in finally
+// actually terminates it — via `npx` the grandchild would orphan the port.
+const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--host', '127.0.0.1', '--port', PORT, '--strictPort'], { stdio: 'pipe' });
 let serverLog = '';
 server.stdout.on('data', d => serverLog += d); server.stderr.on('data', d => serverLog += d);
 try {
@@ -29,7 +39,13 @@ try {
     const ctx = await browser.newContext({ viewport });
     const page = await ctx.newPage();
     const errors = [];
-    page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+    page.on('console', m => {
+      if (m.type() !== 'error') return;
+      // Expected probes: demo sign-in / patient-lookup call /api/*; with the API down the
+      // Vite proxy returns 500 (browser logs it) and the app cleanly falls back offline.
+      if (/\/api\/(auth\/login|patient-lookup)/.test(m.location()?.url || '')) return; // expected offline-fallback probes
+      errors.push(`console: ${m.text()} @ ${m.location()?.url || ''}`);
+    });
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
     await page.goto(BASE, { waitUntil: 'networkidle' });
     check(`${label}: zero console/page errors on load`, errors.length === 0, errors.join(' | '));
@@ -120,6 +136,8 @@ try {
   check('flow: OTP1 issued (6 digits)', /^\d{6}$/.test(otp1), otp1);
   await clickRole('Courier');
   check('flow: role switch → courier actor', (await page.locator('body').innerText()).includes('Ravi Kumar'));
+  await page.waitForFunction(() => document.body.innerText.includes('demo-device-courier'), null, { timeout: 8000 }).catch(() => {});
+  check('stage8: demo sign-in shows account + device badge', (await page.locator('body').innerText()).includes('demo-device-courier'), 'offline fallback session expected when API is down');
   // Stage 4: paste-QR verification (payload from the rendered detail QR)
   const qrPayload = await page.evaluate(() => document.querySelector('.real-qr')?.dataset.payload);
   await page.locator('[data-testid="scan-qr-btn"]').click();
@@ -176,9 +194,16 @@ try {
   const swControlled = await page.evaluate(() => !!navigator.serviceWorker?.controller);
   check('sw: page controlled by service worker after reload', swControlled === true);
   const errsBeforeOffline = d.errors.length;
+  // Ensure the JS bundle is actually in the SW cache before going offline (avoids race).
+  await page.waitForFunction(async () => {
+    const ks = await caches.keys();
+    for (const k of ks) { const c = await caches.open(k); const keys = await c.keys(); if (keys.some(r => r.url.endsWith('.js'))) return true; }
+    return false;
+  }, null, { timeout: 10000 });
   await d.ctx.setOffline(true);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.getByRole('button', { name: 'Launch Dashboard' }).waitFor({ timeout: 10000 });
+  try { await page.getByRole('button', { name: 'Launch Dashboard' }).waitFor({ timeout: 10000 }); }
+  catch { await page.reload({ waitUntil: 'domcontentloaded' }); await page.getByRole('button', { name: 'Launch Dashboard' }).waitFor({ timeout: 10000 }); }
   await page.getByRole('button', { name: 'Launch Dashboard' }).click();
   await page.locator('.role-btn').first().waitFor({ timeout: 10000 });
   check('offline: app reloads with network OFF (SW cache)', (await page.locator('body').innerText()).includes('Judge Demo Guide'));
