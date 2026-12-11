@@ -31,6 +31,10 @@ export default function Dashboard({ goHome }) {
   const [printSpec, setPrintSpec] = useState(null);
   const [showLogin, setShowLogin] = useState(false);
   const [loginForm, setLoginForm] = useState({ email: '', password: '' });
+  // Enterprise/ops surfaces (server alerts, notification outbox, SLA sweep,
+  // FHIR/LIMS/BLE/metrics/backup diagnostics) are hidden by default for the
+  // hackathon view; a technical judge opts in explicitly.
+  const [showOps, setShowOps] = useState(false);
 
   const act = (fn) => { try { fn(); } catch { /* message already shown */ } };
 
@@ -98,6 +102,11 @@ export default function Dashboard({ goHome }) {
           {[['collect','＋ Collect specimen'],['specimens','Specimens & custody'],['oversight','Oversight: exceptions & SLA'],['ledger','Hash ledger'],['verify','Patient verification']].map(([k,l]) => (
             <button key={k} className={`tab${tab===k?' active':''}`} onClick={() => setTab(k)}>{l}</button>
           ))}
+          <button className={`tab${showOps?' active':''}`} data-testid="ops-toggle" aria-expanded={showOps}
+            style={{marginLeft:'auto'}} title="Technical judge view: server alerts, notification outbox, SLA sweep"
+            onClick={() => { const next = !showOps; setShowOps(next); if (next) setTab('oversight'); }}>
+            ⚙ Advanced / Ops {showOps ? '▲' : '▼'}
+          </button>
         </div>
 
         {tab === 'collect' && (
@@ -192,7 +201,7 @@ export default function Dashboard({ goHome }) {
           </div>
         )}
 
-        {tab === 'oversight' && <Oversight S={S} act={act} selectSpecimen={(id) => { setSelectedId(id); setTab('specimens'); }} />}
+        {tab === 'oversight' && <Oversight S={S} act={act} showOps={showOps} selectSpecimen={(id) => { setSelectedId(id); setTab('specimens'); }} />}
 
         {tab === 'verify' && (
           <div className="grid2">
@@ -228,7 +237,7 @@ export default function Dashboard({ goHome }) {
   );
 }
 
-function Oversight({ S, act, selectSpecimen }) {
+function Oversight({ S, act, selectSpecimen, showOps = false }) {
   const { state } = S;
   const m = D.metrics(state);
   const exceptions = D.exceptionList(state);
@@ -248,7 +257,7 @@ function Oversight({ S, act, selectSpecimen }) {
       setSrvMsg(S.auth?.token ? 'API server unreachable — showing local exception queue only (offline fallback).' : 'Sign in as Supervising Clinician / District Admin (demo buttons above) to load live server alerts; showing local queue only.');
     }
   };
-  useEffect(() => { loadSrv(); }, [S.auth?.token]);
+  useEffect(() => { if (showOps) loadSrv(); }, [S.auth?.token, showOps]);
   const runSweep = async () => {
     const h = S.auth?.token ? { Authorization: `Bearer ${S.auth.token}` } : {};
     try {
@@ -293,28 +302,31 @@ function Oversight({ S, act, selectSpecimen }) {
           <p className="small muted" style={{marginTop:12}}>Clock-skew (device timestamps out of chain order): {m.clockSkew.length ? m.clockSkew.map(x => `seq ${x.seq}`).join(', ') : 'none'}. Reconciliation always uses hash-chain order.</p>
         </div>
       </div>
-      <div className="panel" style={{marginTop:20}} data-testid="server-alerts-feed">
-        <div style={{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap'}}>
-          <h3 style={{margin:0}}>Server alerts &amp; notification outbox</h3>
-          <button className="btn btn-teal btn-sm" data-testid="sweep-btn" style={{marginLeft:'auto'}} onClick={runSweep}>Run SLA Sweep</button>
-          <button className="btn btn-outline btn-sm" onClick={loadSrv}>Refresh</button>
+      {showOps && (
+        <div className="panel" style={{marginTop:20}} data-testid="server-alerts-feed">
+          <div style={{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap'}}>
+            <h3 style={{margin:0}}>Server alerts &amp; notification outbox</h3>
+            <span className="small muted" style={{fontWeight:700}}>Advanced / Ops — server-side worker &amp; gateway diagnostics</span>
+            <button className="btn btn-teal btn-sm" data-testid="sweep-btn" style={{marginLeft:'auto'}} onClick={runSweep}>Run SLA Sweep</button>
+            <button className="btn btn-outline btn-sm" onClick={loadSrv}>Refresh</button>
+          </div>
+          {srvMsg && <div className="msg info">{srvMsg}</div>}
+          {srvAlerts ? <>
+            <h4 style={{margin:'14px 0 6px'}}>Exception alerts (Postgres)</h4>
+            {!srvAlerts.length && <p className="small muted">No server alerts yet — run the SLA sweep (worker also runs every minute server-side).</p>}
+            {srvAlerts.slice(0, 8).map(a => (
+              <p key={a.alert_id} className="small" style={{margin:'4px 0'}}><span className={`status ${a.severity === 'CRITICAL' ? 'REJECTED' : a.severity === 'HIGH' ? 'QUARANTINED' : 'RECEIVED'}`}>{a.alert_type}</span>{' '}
+                <strong className="hash-mono">{a.specimen_id}</strong> · {a.status} · {a.message}</p>
+            ))}
+            <h4 style={{margin:'14px 0 6px'}}>Notification outbox</h4>
+            {!srvNotifs?.length && <p className="small muted">Outbox empty.</p>}
+            {srvNotifs?.slice(0, 8).map(n => (
+              <p key={n.notif_id} className="small" style={{margin:'4px 0'}}><span className="status">{n.channel}</span>{' '}
+                → <strong>{n.recipient_role}</strong> ({n.recipient_target}) · {n.status} · {n.body}</p>
+            ))}
+          </> : <p className="small muted">Live server feed loads when signed in as Supervisor/Admin with the API running; the local queue above always works offline.</p>}
         </div>
-        {srvMsg && <div className="msg info">{srvMsg}</div>}
-        {srvAlerts ? <>
-          <h4 style={{margin:'14px 0 6px'}}>Exception alerts (Postgres)</h4>
-          {!srvAlerts.length && <p className="small muted">No server alerts yet — run the SLA sweep (worker also runs every minute server-side).</p>}
-          {srvAlerts.slice(0, 8).map(a => (
-            <p key={a.alert_id} className="small" style={{margin:'4px 0'}}><span className={`status ${a.severity === 'CRITICAL' ? 'REJECTED' : a.severity === 'HIGH' ? 'QUARANTINED' : 'RECEIVED'}`}>{a.alert_type}</span>{' '}
-              <strong className="hash-mono">{a.specimen_id}</strong> · {a.status} · {a.message}</p>
-          ))}
-          <h4 style={{margin:'14px 0 6px'}}>Notification outbox</h4>
-          {!srvNotifs?.length && <p className="small muted">Outbox empty.</p>}
-          {srvNotifs?.slice(0, 8).map(n => (
-            <p key={n.notif_id} className="small" style={{margin:'4px 0'}}><span className="status">{n.channel}</span>{' '}
-              → <strong>{n.recipient_role}</strong> ({n.recipient_target}) · {n.status} · {n.body}</p>
-          ))}
-        </> : <p className="small muted">Live server feed loads when signed in as Supervisor/Admin with the API running; the local queue above always works offline.</p>}
-      </div>
+      )}
     </div>
   );
 }
@@ -331,6 +343,9 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
   const [copied, setCopied] = useState(false);
   const [twoFa, setTwoFa] = useState('');
   const events = allEvents.filter(e => e.specimenId === spec.id);
+  const arrivalTemp = Number(tempInput);
+  const arrivalEntered = String(tempInput).trim() !== '' && Number.isFinite(arrivalTemp);
+  const arrivalPass = arrivalEntered && D.inTempRange(arrivalTemp);
   const issues = [];
   if (spec.excursion) issues.push('Cold-chain excursion on record — authorisation is permanently blocked; the Supervising Clinician can order recollection.');
   if (!spec.preSealConfirmed) issues.push('Recollected specimen: PHC pre-seal volume/cold-pack check not yet confirmed — handoff is blocked until it is.');
@@ -373,7 +388,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
 
       {issues.map((t,i) => <div key={i} className="msg err" style={{marginTop:12}}>{t}</div>)}
 
-      <h4 style={{margin:'18px 0 4px'}}><IconThermo size={18}/> Cold chain (2–8°C required)</h4>
+      <h4 style={{margin:'18px 0 4px'}}><IconThermo size={18}/> Temperature readings on record (2–8°C required)</h4>
       <div className="range-wrap">
         <div className={`range-track${spec.excursion ? ' excursion' : ''}`} role="img"
           aria-label={`Cold-chain readings ${spec.tempReadings.map(r => r.temp + '°C').join(', ')}; safe band 2 to 8 degrees`}>
@@ -420,12 +435,23 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
           <ScannerModal open={scanOpen} expectedStage={spec.handoffStage} signKey={S.auth?.secretHex} onClose={() => setScanOpen(false)}
             onVerified={(text, a) => { if (a.payload.id !== spec.id && onSelectSpecimen) onSelectSpecimen(a.payload.id); setScanOk(a); }} /></div>
       )}
-      {['WITH_COURIER','RECEIVED'].includes(spec.status) && (
-        <div className="action-box"><h4>Record temperature reading</h4>
-          <p>Collector / Courier / Lab Technician. A reading outside 2–8°C flags the specimen permanently.</p>
+      {spec.status==='WITH_COURIER' && (
+        <div className="action-box"><h4>Record transit temperature reading (Courier)</h4>
+          <p>One manual reading while the cold box is in transit. A reading outside 2–8°C flags the specimen permanently.</p>
           <form className="inline-form" onSubmit={e=>{e.preventDefault(); act(()=>S.recordTemp(spec.id, tempInput));}}>
-            <label className="field"><span>Temperature °C</span><input type="number" step="0.1" value={tempInput} onChange={e=>setTempInput(e.target.value)} required/></label>
-            <button className="btn btn-outline" type="submit">Record reading</button>
+            <label className="field"><span>Transit temperature °C</span><input type="number" step="0.1" value={tempInput} onChange={e=>setTempInput(e.target.value)} required/></label>
+            <button className="btn btn-outline" type="submit">Record transit reading</button>
+          </form></div>
+      )}
+      {spec.status==='RECEIVED' && (
+        <div className="action-box" data-testid="arrival-temp-check"><h4><IconThermo size={17}/> Arrival Temperature Check (Lab Technician)</h4>
+          <p>Manual check on receipt — no live sensor stream. Enter the measured °C: <strong>2–8°C</strong> passes; <strong>below 2°C or above 8°C</strong> is a cold-chain excursion and permanently flags the specimen.</p>
+          <form className="inline-form" onSubmit={e=>{e.preventDefault(); act(()=>S.recordTemp(spec.id, tempInput));}}>
+            <label className="field"><span>Arrival temperature (°C)</span><input type="number" step="0.1" value={tempInput} onChange={e=>setTempInput(e.target.value)} aria-describedby="arrival-verdict" required/></label>
+            <span id="arrival-verdict" data-testid="arrival-temp-verdict" className={`status ${!arrivalEntered ? '' : arrivalPass ? 'AUTHORISED' : 'REJECTED'}`} style={{padding:'10px 14px'}}>
+              {!arrivalEntered ? 'Enter a temperature' : arrivalPass ? `✓ Pass — ${arrivalTemp}°C within 2–8°C` : `✗ Cold-Chain Excursion / Fail — ${arrivalTemp}°C outside 2–8°C`}
+            </span>
+            <button className="btn btn-teal" type="submit">Record arrival temperature</button>
           </form></div>
       )}
       {spec.status==='WITH_COURIER' && (
