@@ -155,7 +155,7 @@ function parseRecollectionOf(n) {
  * Returns { status, body } — body always { inserted, duplicates, rejected, clockSkewFlags }.
  * Any validation failure rolls back the whole batch (nothing half-applied).
  */
-export async function syncBatch(client, rawEvents, { now = Date.now(), skewThresholdMs = SKEW_THRESHOLD_MS, auth = null, totpCode = null } = {}) {
+export async function syncBatch(client, rawEvents, { now = Date.now(), skewThresholdMs = SKEW_THRESHOLD_MS, auth = null, totpCode = null, afterCommit = null } = {}) {
   const body = { inserted: 0, duplicates: 0, rejected: [], clockSkewFlags: 0 };
   const fail = async (reason, event_hash, status = 422) => {
     await client.query('ROLLBACK');
@@ -196,6 +196,7 @@ export async function syncBatch(client, rawEvents, { now = Date.now(), skewThres
       else { seenInBatch.add(n.event_hash); fresh.push(n); }
     }
 
+    const insertedRows = [];
     // Auth mode: resolve every fresh event's device key up front.
     let deviceById = new Map();
     if (auth && fresh.length) {
@@ -262,25 +263,29 @@ export async function syncBatch(client, rawEvents, { now = Date.now(), skewThres
            ON CONFLICT (event_hash) DO NOTHING RETURNING event_hash`,
           [n.event_hash, n.prev_hash, n.specimen_id, n.seq, n.event_type, n.actor_id, n.role, n.device_ts, n.payload_json, n.signature, !!skew]);
         if (ins.rowCount === 0) { body.duplicates++; }
-        else body.inserted++;
+        else { body.inserted++; insertedRows.push(n); }
 
         // Projection upsert — derived here, inside the same transaction.
         const nextStatus = target ?? curStatus ?? 'COLLECTED';
         const assignedLab = parseAssignedLab(n, cur?.assigned_lab ?? null);
         const recol = parseRecollectionOf(n) ?? cur?.recollection_of ?? null;
+        const dispatchedAt = n.event_type === 'HANDOFF_TO_COURIER' ? n.device_ts : null;
         await client.query(
-          `INSERT INTO specimens (specimen_id, status, assigned_lab, recollection_of, last_event_hash, last_seq, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,NOW())
+          `INSERT INTO specimens (specimen_id, status, assigned_lab, recollection_of, last_event_hash, last_seq, dispatched_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
            ON CONFLICT (specimen_id) DO UPDATE SET status=EXCLUDED.status, assigned_lab=EXCLUDED.assigned_lab,
              recollection_of=EXCLUDED.recollection_of, last_event_hash=EXCLUDED.last_event_hash,
-             last_seq=EXCLUDED.last_seq, updated_at=NOW()`,
-          [n.specimen_id, nextStatus, assignedLab, recol, n.event_hash, n.seq]);
+             last_seq=EXCLUDED.last_seq, dispatched_at=COALESCE(EXCLUDED.dispatched_at, specimens.dispatched_at), updated_at=NOW()`,
+          [n.specimen_id, nextStatus, assignedLab, recol, n.event_hash, n.seq, dispatchedAt]);
         proj.set(n.specimen_id, { status: nextStatus, assigned_lab: assignedLab, recollection_of: recol });
 
         expectedPrev = n.event_hash; expectedSeq++; prevDeviceTs = n.device_ts;
       }
     }
     await client.query('COMMIT');
+    if (afterCommit && insertedRows.length) {
+      try { body.notifications = await afterCommit(client, insertedRows); } catch { /* notification failures never fail a committed sync */ }
+    }
     return { status: 200, body };
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch {}

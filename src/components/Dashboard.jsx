@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Logo, RealBarcode, RealQR, IconWifiOff, IconThermo } from './art.jsx';
 import { qrPayloadFor, nextHandoffStage, assessQrPayload } from '../lib/codes.js';
 import { ScannerModal, PrintLabelModal, JudgeGuide } from './tools.jsx';
@@ -232,6 +232,33 @@ function Oversight({ S, act, selectSpecimen }) {
   const { state } = S;
   const m = D.metrics(state);
   const exceptions = D.exceptionList(state);
+  const [srvAlerts, setSrvAlerts] = useState(null);
+  const [srvNotifs, setSrvNotifs] = useState(null);
+  const [srvMsg, setSrvMsg] = useState('');
+  const loadSrv = async () => {
+    const h = S.auth?.token ? { Authorization: `Bearer ${S.auth.token}` } : {};
+    try {
+      const [a, n] = await Promise.all([fetch('/api/alerts', { headers: h }), fetch('/api/notifications', { headers: h })]);
+      if (!a.ok || !n.ok) throw new Error(`api ${a.status}/${n.status}`);
+      setSrvAlerts((await a.json()).alerts);
+      setSrvNotifs((await n.json()).notifications);
+      setSrvMsg('');
+    } catch {
+      setSrvAlerts(null); setSrvNotifs(null);
+      setSrvMsg(S.auth?.token ? 'API server unreachable — showing local exception queue only (offline fallback).' : 'Sign in as Supervising Clinician / District Admin (demo buttons above) to load live server alerts; showing local queue only.');
+    }
+  };
+  useEffect(() => { loadSrv(); }, [S.auth?.token]);
+  const runSweep = async () => {
+    const h = S.auth?.token ? { Authorization: `Bearer ${S.auth.token}` } : {};
+    try {
+      const r = await fetch('/api/worker/sweep', { method: 'POST', headers: h });
+      const b = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(b?.error || `HTTP ${r.status}`);
+      setSrvMsg(`SLA sweep done: ${b.alertsCreated} new alert(s), ${b.notificationsQueued} notification(s) queued.`);
+    } catch (e) { setSrvMsg(`Sweep unavailable: ${e.message} — API offline or sign in as Supervisor/Admin.`); }
+    loadSrv();
+  };
   return (
     <div>
       <div className="stats" style={{gridTemplateColumns:'repeat(5,1fr)'}}>
@@ -265,6 +292,28 @@ function Oversight({ S, act, selectSpecimen }) {
             <tbody>{Object.entries(m.byPhc).map(([phc,v]) => <tr key={phc}><td>{phc}</td><td>{v.total}</td><td>{v.rejected}</td><td>{v.excursion}</td></tr>)}</tbody></table>
           <p className="small muted" style={{marginTop:12}}>Clock-skew (device timestamps out of chain order): {m.clockSkew.length ? m.clockSkew.map(x => `seq ${x.seq}`).join(', ') : 'none'}. Reconciliation always uses hash-chain order.</p>
         </div>
+      </div>
+      <div className="panel" style={{marginTop:20}} data-testid="server-alerts-feed">
+        <div style={{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap'}}>
+          <h3 style={{margin:0}}>Server alerts &amp; notification outbox</h3>
+          <button className="btn btn-teal btn-sm" data-testid="sweep-btn" style={{marginLeft:'auto'}} onClick={runSweep}>Run SLA Sweep</button>
+          <button className="btn btn-outline btn-sm" onClick={loadSrv}>Refresh</button>
+        </div>
+        {srvMsg && <div className="msg info">{srvMsg}</div>}
+        {srvAlerts ? <>
+          <h4 style={{margin:'14px 0 6px'}}>Exception alerts (Postgres)</h4>
+          {!srvAlerts.length && <p className="small muted">No server alerts yet — run the SLA sweep (worker also runs every minute server-side).</p>}
+          {srvAlerts.slice(0, 8).map(a => (
+            <p key={a.alert_id} className="small" style={{margin:'4px 0'}}><span className={`status ${a.severity === 'CRITICAL' ? 'REJECTED' : a.severity === 'HIGH' ? 'QUARANTINED' : 'RECEIVED'}`}>{a.alert_type}</span>{' '}
+              <strong className="hash-mono">{a.specimen_id}</strong> · {a.status} · {a.message}</p>
+          ))}
+          <h4 style={{margin:'14px 0 6px'}}>Notification outbox</h4>
+          {!srvNotifs?.length && <p className="small muted">Outbox empty.</p>}
+          {srvNotifs?.slice(0, 8).map(n => (
+            <p key={n.notif_id} className="small" style={{margin:'4px 0'}}><span className="status">{n.channel}</span>{' '}
+              → <strong>{n.recipient_role}</strong> ({n.recipient_target}) · {n.status} · {n.body}</p>
+          ))}
+        </> : <p className="small muted">Live server feed loads when signed in as Supervisor/Admin with the API running; the local queue above always works offline.</p>}
       </div>
     </div>
   );
