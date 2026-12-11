@@ -1,0 +1,9 @@
+node_modules
+dist
+.git
+.github
+*.log
+/tmp
+/ops
+coverage
+.DS_Store

@@ -8,6 +8,7 @@ import { seedUsers, DEMO_PASSWORD } from '../server/seed.js';
 import { runSlaSweep } from '../server/worker.js';
 import { notifyForEvents } from '../server/notify.js';
 import { signEventCanonical } from '../src/lib/codes.js';
+import { signSmsWebhook, DEV_SMS_WEBHOOK_SECRET } from '../server/security.js';
 
 const URL_DB = process.env.DATABASE_URL || 'postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu';
 let pool, dbOk = false, base, server;
@@ -135,9 +136,17 @@ test('SMS inbound: valid courier HANDOFF commits; unknown phone / wrong TOTP rej
     D.ROLES.collector.actor, 'collector');
   st = created.state; const id = created.specimen.id;
   assert.equal((await internalSync(st.ledger)).status, 200);
-  const sms = (from_phone, text) => fetch(`${base}/api/sms/inbound`, { method: 'POST',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from_phone, text }) })
-    .then(async r => ({ status: r.status, body: await r.json() }));
+  const sms = (from_phone, text, { signature = true, secret = DEV_SMS_WEBHOOK_SECRET } = {}) => {
+    const raw = JSON.stringify({ from_phone, text });
+    const headers = { 'Content-Type': 'application/json' };
+    if (signature) headers['X-Webhook-Signature'] = signSmsWebhook(secret, raw);
+    return fetch(`${base}/api/sms/inbound`, { method: 'POST', headers, body: raw })
+      .then(async r => ({ status: r.status, body: await r.json() }));
+  };
+
+  // Stage 12: unsigned / tampered signatures rejected before any user lookup
+  assert.equal((await sms('+919876543211', `HANDOFF ${id} 123456`, { signature: false })).status, 401);
+  assert.equal((await sms('+919876543211', `HANDOFF ${id} 123456`, { secret: 'wrong-secret' })).status, 401);
 
   const unknown = await sms('+919000000000', `HANDOFF ${id} 123456`);
   assert.equal(unknown.status, 401);

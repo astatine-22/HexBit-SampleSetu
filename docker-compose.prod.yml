@@ -1,0 +1,48 @@
+# sample_setu production compose — WAL archiving for PITR + hardened app.
+services:
+  postgres:
+    image: postgres:16-alpine
+    command: >
+      postgres
+      -c wal_level=replica
+      -c archive_mode=on
+      -c archive_command='test ! -f /var/lib/postgresql/archive/%f && cp %p /var/lib/postgresql/archive/%f'
+      -c max_wal_senders=3
+    environment:
+      POSTGRES_DB: sample_setu
+      POSTGRES_USER: sample_setu
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sample_setu}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - pgarchive:/var/lib/postgresql/archive
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sample_setu -d sample_setu"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      PORT: 8787
+      DATABASE_URL: postgresql://sample_setu:${POSTGRES_PASSWORD:-sample_setu}@postgres:5432/sample_setu
+      # Required — no defaults in production (assertProductionConfig fails fast).
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (>=32 chars)}
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:?PII_ENCRYPTION_KEY must be set (>=32 bytes hex)}
+      SMS_WEBHOOK_SECRET: ${SMS_WEBHOOK_SECRET:?SMS_WEBHOOK_SECRET must be set}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://sample-setu.example}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8787:8787"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  pgarchive:

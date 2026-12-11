@@ -111,3 +111,15 @@ CREATE TABLE IF NOT EXISTS lims_exports (
   target_url   TEXT,
   created_at   TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Stage 13: exponential backoff + DEAD_LETTER for outbox and LIMS export queues
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS last_error TEXT;
+ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_status_check;
+ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_status_check
+  CHECK (status IN ('QUEUED','SENT','FAILED','DEAD_LETTER'));
+
+ALTER TABLE lims_exports ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE lims_exports ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE lims_exports ADD COLUMN IF NOT EXISTS last_error TEXT;

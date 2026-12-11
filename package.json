@@ -9,7 +9,9 @@
     "preview": "vite preview --host 127.0.0.1",
     "test": "node --test --test-concurrency=1 test/",
     "server": "node server/index.js",
-    "db:schema": "psql postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu -f server/schema.sql"
+    "db:schema": "psql postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu -f server/schema.sql",
+    "db:migrate": "node server/migrate.js",
+    "backup": "bash ops/pg-backup.sh"
   },
   "dependencies": {
     "jsqr": "^1.4.0",

@@ -5,6 +5,14 @@
 // Queuing is always a DB insert first (outbox pattern): dispatch can be retried
 // by re-running dispatchOutbox() without ever losing a notification.
 
+export const MAX_RETRIES = 5;
+export const BASE_BACKOFF_MS = 5000;
+
+/** Exponential backoff: base * 2^retryCount, capped at 2 hours. */
+export function computeBackoffMs(retryCount, baseMs = BASE_BACKOFF_MS, capMs = 2 * 3600_000) {
+  return Math.min(capMs, baseMs * Math.pow(2, Math.max(0, retryCount)));
+}
+
 async function dispatchViaProvider(row) {
   const body = row.body;
   if (process.env.MSG91_AUTH_KEY) {
@@ -46,28 +54,55 @@ export async function queueNotification(client, { alertId = null, recipientRole,
       `UPDATE notification_outbox SET status='SENT', provider_ref=$1, sent_at=NOW() WHERE notif_id=$2 RETURNING *`,
       [ref, row.notif_id]);
     return done.rows[0];
-  } catch {
-    const failed = await client.query(`UPDATE notification_outbox SET status='FAILED' WHERE notif_id=$1 RETURNING *`, [row.notif_id]);
+  } catch (e) {
+    const backoff = computeBackoffMs(0);
+    const failed = await client.query(
+      `UPDATE notification_outbox SET status='FAILED', retry_count=1, last_error=$1,
+         next_retry_at = NOW() + ($2::int * INTERVAL '1 millisecond') WHERE notif_id=$3 RETURNING *`,
+      [String(e?.message || 'dispatch failed').slice(0, 500), backoff, row.notif_id]);
     return failed.rows[0];
   }
 }
 
-/** Retry dispatch for any QUEUED/FAILED rows (called by worker sweep). */
-export async function dispatchOutbox(client, limit = 50) {
+/** Retry dispatch for QUEUED/FAILED rows whose backoff has elapsed.
+ *  Increments retry_count; DEAD_LETTER at maxRetries. `now` and `maxRetries`
+ *  are injectable for deterministic tests. */
+export async function dispatchOutbox(client, limitOrOpts = 50, maybeOpts = {}) {
+  const opts = typeof limitOrOpts === 'object' && limitOrOpts !== null ? limitOrOpts : maybeOpts;
+  const limit = typeof limitOrOpts === 'number' ? limitOrOpts : (opts.limit || 50);
+  const { maxRetries = MAX_RETRIES, now = () => Date.now(), baseMs = BASE_BACKOFF_MS, dispatchFn = dispatchViaProvider } = opts;
+  const nowIso = new Date(now()).toISOString();
   const { rows } = await client.query(
-    `SELECT * FROM notification_outbox WHERE status IN ('QUEUED','FAILED') ORDER BY notif_id ASC LIMIT $1`, [limit]);
-  let sent = 0, failed = 0;
+    `SELECT * FROM notification_outbox
+     WHERE status IN ('QUEUED','FAILED') AND next_retry_at <= $1
+     ORDER BY notif_id ASC LIMIT $2`, [nowIso, limit]);
+  let sent = 0, failed = 0, deadLettered = 0;
   for (const row of rows) {
     try {
-      const ref = await dispatchViaProvider(row);
-      await client.query(`UPDATE notification_outbox SET status='SENT', provider_ref=$1, sent_at=NOW() WHERE notif_id=$2`, [ref, row.notif_id]);
+      const ref = await dispatchFn(row);
+      await client.query(
+        `UPDATE notification_outbox SET status='SENT', provider_ref=$1, sent_at=$2, last_error=NULL WHERE notif_id=$3`,
+        [ref, nowIso, row.notif_id]);
       sent++;
-    } catch {
-      await client.query(`UPDATE notification_outbox SET status='FAILED' WHERE notif_id=$1`, [row.notif_id]);
-      failed++;
+    } catch (e) {
+      const retryCount = (row.retry_count || 0) + 1;
+      const err = String(e?.message || 'dispatch failed').slice(0, 500);
+      if (retryCount >= maxRetries) {
+        await client.query(
+          `UPDATE notification_outbox SET status='DEAD_LETTER', retry_count=$1, last_error=$2 WHERE notif_id=$3`,
+          [retryCount, err, row.notif_id]);
+        deadLettered++;
+      } else {
+        const backoff = computeBackoffMs(retryCount - 1, baseMs);
+        await client.query(
+          `UPDATE notification_outbox SET status='FAILED', retry_count=$1, last_error=$2,
+             next_retry_at = $3::timestamptz + ($4::int * INTERVAL '1 millisecond') WHERE notif_id=$5`,
+          [retryCount, err, nowIso, backoff, row.notif_id]);
+        failed++;
+      }
     }
   }
-  return { attempted: rows.length, sent, failed };
+  return { attempted: rows.length, sent, failed, deadLettered };
 }
 
 /** Idempotently raise an exception alert; notify only when newly created. */

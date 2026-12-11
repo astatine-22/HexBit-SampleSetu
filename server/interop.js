@@ -59,6 +59,52 @@ export async function buildFhirReport(pool, specimenId) {
   return { report, proj, patCode, testType };
 }
 
+import { computeBackoffMs, MAX_RETRIES } from './notify.js';
+
+async function dispatchToLims(targetUrl, fhir, exportId) {
+  if (!targetUrl) return `local-lims-${exportId}`; // LOCAL_LIMS simulator
+  const resp = await fetch(targetUrl, {
+    method: 'POST', headers: { 'Content-Type': 'application/fhir+json' },
+    body: JSON.stringify(fhir),
+  });
+  if (!resp.ok) throw new Error(`LIMS HTTP ${resp.status}`);
+  return `lims-${exportId}`;
+}
+
+/** Retry PENDING/FAILED LIMS exports whose backoff elapsed; DEAD_LETTER at maxRetries. */
+export async function dispatchLimsExports(client, opts = {}) {
+  const { maxRetries = MAX_RETRIES, now = () => Date.now(), baseMs = 5000, limit = 50, dispatchFn } = opts;
+  const nowIso = new Date(now()).toISOString();
+  const { rows } = await client.query(
+    `SELECT * FROM lims_exports WHERE status IN ('PENDING','FAILED','QUEUED') AND next_retry_at <= $1
+     ORDER BY export_id ASC LIMIT $2`, [nowIso, limit]);
+  let sent = 0, failed = 0, deadLettered = 0;
+  for (const row of rows) {
+    try {
+      const ref = await (dispatchFn || ((r) => dispatchToLims(r.target_url, r.payload_json, r.export_id)))(row);
+      await client.query(
+        `UPDATE lims_exports SET status='SENT', last_error=NULL WHERE export_id=$1`, [row.export_id]);
+      sent++; void ref;
+    } catch (e) {
+      const retryCount = (row.retry_count || 0) + 1;
+      const err = String(e?.message || 'lims dispatch failed').slice(0, 500);
+      if (retryCount >= maxRetries) {
+        await client.query(`UPDATE lims_exports SET status='DEAD_LETTER', retry_count=$1, last_error=$2 WHERE export_id=$3`,
+          [retryCount, err, row.export_id]);
+        deadLettered++;
+      } else {
+        const backoff = computeBackoffMs(retryCount - 1, baseMs);
+        await client.query(
+          `UPDATE lims_exports SET status='FAILED', retry_count=$1, last_error=$2,
+             next_retry_at = $3::timestamptz + ($4::int * INTERVAL '1 millisecond') WHERE export_id=$5`,
+          [retryCount, err, nowIso, backoff, row.export_id]);
+        failed++;
+      }
+    }
+  }
+  return { attempted: rows.length, sent, failed, deadLettered };
+}
+
 /** Record export + dispatch. LOCAL_LIMS simulator when LIMS_WEBHOOK_URL unset. */
 export async function recordAndDispatchExport(pool, specimenId, fhir) {
   const targetUrl = process.env.LIMS_WEBHOOK_URL || null;
@@ -67,17 +113,15 @@ export async function recordAndDispatchExport(pool, specimenId, fhir) {
      VALUES ($1,'FHIR_R4',$2,'PENDING',$3) RETURNING export_id`,
     [specimenId, fhir, targetUrl]);
   const exportId = ins.rows[0].export_id;
-  let status = 'SENT', ref = `local-lims-${exportId}`;
-  if (targetUrl) {
-    try {
-      const resp = await fetch(targetUrl, {
-        method: 'POST', headers: { 'Content-Type': 'application/fhir+json' },
-        body: JSON.stringify(fhir),
-      });
-      if (!resp.ok) throw new Error(`LIMS HTTP ${resp.status}`);
-      status = 'SENT'; ref = `lims-${exportId}`;
-    } catch { status = 'FAILED'; }
+  let status = 'SENT', ref = null, err = null;
+  try { ref = await dispatchToLims(targetUrl, fhir, exportId); }
+  catch (e) {
+    status = 'FAILED'; err = String(e?.message || 'dispatch failed').slice(0, 500);
+    await pool.query(
+      `UPDATE lims_exports SET status=$1, retry_count=1, last_error=$2,
+         next_retry_at = NOW() + ($3::int * INTERVAL '1 millisecond') WHERE export_id=$4`,
+      [status, err, computeBackoffMs(0), exportId]);
   }
-  await pool.query('UPDATE lims_exports SET status=$1 WHERE export_id=$2', [status, exportId]);
+  if (status === 'SENT') await pool.query('UPDATE lims_exports SET status=$1 WHERE export_id=$2', [status, exportId]);
   return { export_id: exportId, status, provider_ref: ref, target_url: targetUrl || 'LOCAL_LIMS' };
 }

@@ -1,7 +1,9 @@
 // sample_setu sync & read API — Node built-in http + pg (minimal deps).
 // Run: DATABASE_URL=postgres://user:pass@host:5433/db npm run server
 import http from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { readFile, stat } from 'node:fs/promises';
 import pg from 'pg';
 import { syncBatch, canonicalOf } from './sync.js';
 import { hashEvent, GENESIS } from '../src/lib/domain.js';
@@ -13,6 +15,55 @@ import { storePatientPII, getPatientPII } from './privacy.js';
 import { buildFhirReport, recordAndDispatchExport } from './interop.js';
 import { verifyTotp, DELAY_REASONS } from '../src/lib/domain.js';
 import { signJwt, verifyJwt, verifyPassword, provisionDevice } from './auth.js';
+import {
+  assertProductionConfig, createRateLimiter, createTwoFaLockout, verifySmsWebhook,
+  corsOrigins, isOriginAllowed, securityHeaders, MAX_BODY_BYTES,
+} from './security.js';
+import { createMetrics, queueGauges, renderPrometheus } from './metrics.js';
+import { logRequest, newReqId, setLogSink } from './logger.js';
+
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+/** Resolved per call so DIST_DIR can be overridden at runtime (tests/deploys). */
+export const distDir = () => process.env.DIST_DIR || path.join(SERVER_DIR, '..', 'dist');
+export const DIST_DIR = distDir();
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon', '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8', '.map': 'application/json; charset=utf-8',
+};
+
+/** Serve the built Vite SPA from dist/ (production container). Returns true if handled.
+ *  Only pathname-safe joins inside DIST_DIR; API routes never reach here. */
+async function serveStatic(req, res, pathname, headersExtra) {
+  const DIST_DIR = distDir();
+  const indexFile = path.join(DIST_DIR, 'index.html');
+  let indexExists = true;
+  try { await stat(indexFile); } catch { indexExists = false; }
+  if (!indexExists) return false;
+  const rel = pathname === '/' ? '/index.html' : pathname;
+  const target = path.join(DIST_DIR, path.normalize(rel).replace(/^\/+/, ''));
+  if (!target.startsWith(DIST_DIR)) return false; // traversal guard
+  let filePath = target, body = null;
+  try { body = await readFile(filePath); }
+  catch {
+    if (!path.extname(rel)) { filePath = indexFile; body = await readFile(indexFile); } // SPA fallback
+    else return false;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  const isHashed = /-[A-Za-z0-9_]{8,}\.(js|css)$/.test(filePath);
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Length': body.length,
+    'Cache-Control': isHashed ? 'public, max-age=31536000, immutable' : 'no-cache',
+    ...HDRS,
+    ...headersExtra,
+  });
+  res.end(body);
+  return true;
+}
 
 export const DATABASE_URL = process.env.DATABASE_URL ||
   'postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu';
@@ -21,20 +72,46 @@ export function createPool(url = DATABASE_URL) {
   return new pg.Pool({ connectionString: url });
 }
 
-function sendJson(res, status, obj) {
+const ALLOWED_ORIGINS = corsOrigins();
+const HDRS = securityHeaders();
+
+function corsHeadersFor(req) {
+  const origin = req?.headers?.origin;
+  if (origin && isOriginAllowed(origin, ALLOWED_ORIGINS)) {
+    return {
+      'Access-Control-Allow-Origin': origin,
+      'Vary': 'Origin',
+      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Webhook-Signature, X-Webhook-Secret, X-Twilio-Signature',
+    };
+  }
+  return {}; // disallowed origin: no ACAO granted
+}
+
+function sendJson(res, status, obj, req = null, extraHeaders = {}) {
+  const rq = req || res.req || null;
   const data = JSON.stringify(obj);
   res.writeHead(status, {
     'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    ...HDRS,
+    ...corsHeadersFor(rq),
+    ...extraHeaders,
   });
   res.end(data);
 }
 
+const BODY_TOO_LARGE = Symbol('BODY_TOO_LARGE');
+async function readRaw(req, maxBytes = MAX_BODY_BYTES) {
+  let size = 0; const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) { const e = new Error('payload too large'); e.code = 'BODY_TOO_LARGE'; throw e; }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 async function readJson(req) {
-  let raw = '';
-  for await (const chunk of req) { raw += chunk; if (raw.length > 5_000_000) throw new Error('body too large'); }
+  const raw = await readRaw(req);
   return raw ? JSON.parse(raw) : {};
 }
 async function userFromRequest(pool, req) {
@@ -77,15 +154,74 @@ function signedWireEvent({ seq, prev, id, type, actor, role, payloadText, payloa
 }
 const TERMINAL = ['REJECTED', 'QUARANTINED', 'AUTHORISED'];
 
-export function createServer(pool) {
+export function createServer(pool, opts = {}) {
+  const nowFn = opts.now || (() => Date.now());
+  const metrics = opts.metrics || createMetrics();
+  const startedAt = nowFn();
+  if (opts.logSink) setLogSink(opts.logSink);
+  const loginLimiter = opts.loginLimiter || createRateLimiter({ limit: 10, windowMs: 15 * 60_000, now: nowFn });
+  const lookupLimiter = opts.lookupLimiter || createRateLimiter({ limit: 20, windowMs: 5 * 60_000, now: nowFn });
+  const smsLimiter = opts.smsLimiter || createRateLimiter({ limit: 30, windowMs: 5 * 60_000, now: nowFn });
+  const twoFa = opts.twoFaLockout || createTwoFaLockout({ now: nowFn });
+  const env = opts.env || process.env;
+
+  const clientIp = (req) => (String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket?.remoteAddress || 'unknown';
+  const tooMany = (res, req, retryAfterSec, body) => sendJson(res, 429, body, req, { 'Retry-After': String(retryAfterSec) });
+
   return http.createServer(async (req, res) => {
+    const reqId = newReqId();
+    const t0 = nowFn();
+    res.on('finish', () => {
+      const path = (() => { try { return new URL(req.url, 'http://127.0.0.1').pathname; } catch { return req.url; } })();
+      logRequest({ req_id: reqId, method: req.method, path, status: res.statusCode, duration_ms: nowFn() - t0 });
+      metrics.inc('http_requests_total', { method: req.method, status: res.statusCode });
+      if (res.statusCode === 403) metrics.inc('http_403_total');
+      if (res.statusCode === 409) metrics.inc('http_409_total');
+      if (res.statusCode === 429) metrics.inc('http_429_total');
+    });
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
-      if (req.method === 'OPTIONS') { sendJson(res, 204, {}); return; }
-      if (req.method === 'GET' && url.pathname === '/health') { sendJson(res, 200, { ok: true }); return; }
+      const origin = req.headers.origin;
+      if (origin && !isOriginAllowed(origin, ALLOWED_ORIGINS)) {
+        sendJson(res, 403, { error: 'origin not allowed' }, req);
+        return;
+      }
+      if (req.method === 'OPTIONS') { sendJson(res, 204, {}, req); return; }
+      // Liveness: no DB call, always fast.
+      if (req.method === 'GET' && url.pathname === '/health') {
+        sendJson(res, 200, { ok: true, service: 'sample_setu', uptime_s: Math.round((nowFn() - startedAt) / 1000) });
+        return;
+      }
+      // Readiness: real Postgres probe.
+      if (req.method === 'GET' && url.pathname === '/readyz') {
+        try {
+          await pool.query('SELECT 1');
+          sendJson(res, 200, { ok: true, db: 'up' });
+        } catch {
+          sendJson(res, 503, { ok: false, db: 'down' });
+        }
+        return;
+      }
+      // Prometheus metrics (+ JSON when requested).
+      if (req.method === 'GET' && url.pathname === '/metrics') {
+        let gauges = { outbox: {}, lims: {} };
+        try { gauges = await queueGauges(pool); } catch { /* DB down → counters only */ }
+        if (String(req.headers.accept || '').includes('application/json')) {
+          sendJson(res, 200, { counters: metrics.snapshot(), gauges, uptime_s: Math.round((nowFn() - startedAt) / 1000) });
+          return;
+        }
+        const text = renderPrometheus({ counters: metrics.snapshot(), gauges, uptimeS: (nowFn() - startedAt) / 1000 });
+        res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', ...HDRS, ...corsHeadersFor(req) });
+        res.end(text);
+        return;
+      }
 
       if (req.method === 'POST' && url.pathname === '/api/auth/login') {
-        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        let b; try { b = await readJson(req); } catch (e) { sendJson(res, e.code === 'BODY_TOO_LARGE' ? 413 : 400, { error: e.code === 'BODY_TOO_LARGE' ? 'payload too large' : 'invalid JSON' }); return; }
+        const ipKey = `login:ip:${clientIp(req)}`;
+        const emailKey = `login:email:${String(b.email || '').toLowerCase()}`;
+        const r1 = loginLimiter.hit(ipKey); const r2 = loginLimiter.hit(emailKey);
+        if (!r1.allowed || !r2.allowed) { tooMany(res, req, Math.max(r1.retryAfterSec, r2.retryAfterSec), { error: 'too many login attempts — try again later' }); return; }
         const user = (await pool.query('SELECT * FROM users WHERE email=$1', [b.email || ''])).rows[0];
         if (!user || !user.active || !verifyPassword(b.password || '', user.password_hash)) {
           sendJson(res, 401, { error: 'invalid email/password' }); return;
@@ -114,8 +250,9 @@ export function createServer(pool) {
       }
 
       if (req.method === 'POST' && url.pathname === '/api/sync/events') {
-        let raw = '';
-        for await (const chunk of req) { raw += chunk; if (raw.length > 5_000_000) { sendJson(res, 413, { error: 'body too large' }); return; } }
+        let raw;
+        try { raw = await readRaw(req); } // 100 KB cap → 413 via BODY_TOO_LARGE
+        catch (e) { sendJson(res, e.code === 'BODY_TOO_LARGE' ? 413 : 400, { error: e.code === 'BODY_TOO_LARGE' ? 'payload too large' : 'invalid body' }); return; }
         let parsed;
         try { parsed = JSON.parse(raw || '{}'); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
         const user = await userFromRequest(pool, req);
@@ -259,6 +396,10 @@ export function createServer(pool) {
         if (action === 'enter-result' && !String(b.result_text || b.result || '').trim()) {
           sendJson(res, 400, { error: 'result_text required' }); return;
         }
+        if (action === 'authorise' && twoFa.isLocked(user.user_id)) {
+          tooMany(res, req, Math.ceil(10 * 60), { error: '2fa-locked — too many failed 2FA attempts, cooldown active', reason: '2fa-locked' });
+          return;
+        }
         const { seq, prev } = await chainHead(pool);
         let wire;
         if (action === 'enter-result') {
@@ -279,7 +420,16 @@ export function createServer(pool) {
         try {
           const auth = { user: { user_id: user.user_id, role: user.role, facility_id: user.facility_id }, totpSecretHex: user.totp_2fa_secret };
           const { status, body } = await syncBatch(client, [wire], { auth, totpCode: b.totp_2fa_code ?? b.totpCode ?? null, afterCommit: (c, rows) => notifyForEvents(c, rows) });
-          if (status !== 200) { sendJson(res, status, { error: body.rejected?.map(r => r.reason).join('; ') || 'rejected', ...body }); return; }
+          if (status !== 200) {
+            const errText = body.rejected?.map(r => r.reason).join('; ') || 'rejected';
+            if (action === 'authorise' && /2fa/i.test(errText)) {
+              const lk = twoFa.fail(user.user_id);
+              if (lk.locked) { sendJson(res, 429, { error: '2fa-locked — too many failed 2FA attempts', reason: '2fa-locked' }, req, { 'Retry-After': String(lk.retryAfterSec) }); return; }
+              sendJson(res, 403, { error: errText, remaining2faAttempts: lk.remaining }, req); return;
+            }
+            sendJson(res, status, { error: errText, ...body }); return;
+          }
+          if (action === 'authorise') twoFa.succeed(user.user_id);
           sendJson(res, 200, { ok: true, specimen_id: id, status: action === 'enter-result' ? 'RESULT_LOCKED' : 'AUTHORISED', event_hash: wire.event_hash, ...body });
         } finally { client.release(); }
         return;
@@ -288,6 +438,8 @@ export function createServer(pool) {
       // ---- Stage 9: server-enforced patient lookup gate (no auth; no PII leak) ----
       if ((req.method === 'GET' && url.pathname === '/api/patient-lookup') ||
           (req.method === 'POST' && url.pathname === '/api/patient-lookup')) {
+        const lk = lookupLimiter.hit(`lookup:ip:${clientIp(req)}`);
+        if (!lk.allowed) { tooMany(res, req, lk.retryAfterSec, { error: 'too many lookups — try again later' }); return; }
         let specimenId = url.searchParams.get('specimen_id');
         let patientCode = url.searchParams.get('patient_code');
         if (req.method === 'POST') {
@@ -360,9 +512,19 @@ export function createServer(pool) {
 
       // ---- Stage 10: 2G SMS/USSD fallback (feature-phone gateway webhook) ----
       if (req.method === 'POST' && url.pathname === '/api/sms/inbound') {
-        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { sms: 'sample_setu: invalid request' }); return; }
+        const sk = smsLimiter.hit(`sms:ip:${clientIp(req)}`);
+        if (!sk.allowed) { tooMany(res, req, sk.retryAfterSec, { sms: 'sample_setu: too many messages — slow down.' }); return; }
+        let raw;
+        try { raw = await readRaw(req); }
+        catch (e) { sendJson(res, e.code === 'BODY_TOO_LARGE' ? 413 : 400, { sms: e.code === 'BODY_TOO_LARGE' ? 'sample_setu: message too large' : 'sample_setu: invalid request' }); return; }
+        let b; try { b = raw ? JSON.parse(raw) : {}; } catch { sendJson(res, 400, { sms: 'sample_setu: invalid request' }); return; }
+        const sig = verifySmsWebhook({ headers: req.headers, rawBody: raw, url: `http://${req.headers.host}${url.pathname}`, params: Object.fromEntries(Object.entries(b).map(([k, v]) => [k, String(v)])), env });
+        if (!sig.ok) { sendJson(res, 401, { sms: `sample_setu: webhook signature rejected (${sig.reason})` }); return; }
         const phone = String(b.from_phone || b.fromPhone || '').trim();
         const text = String(b.text || '').trim();
+        const phoneKey = `sms:phone:${phone}`;
+        const pk = smsLimiter.hit(phoneKey);
+        if (!pk.allowed) { tooMany(res, req, pk.retryAfterSec, { sms: 'sample_setu: too many messages from this number — slow down.' }); return; }
         const user = phone ? (await pool.query('SELECT * FROM users WHERE phone=$1 AND active=TRUE', [phone])).rows[0] : null;
         if (!user) { sendJson(res, 401, { sms: 'sample_setu: unknown phone number. Ask your facility to register this number.' }); return; }
         const smsReply = (status, msg) => sendJson(res, status, { sms: `sample_setu: ${msg}` });
@@ -426,19 +588,30 @@ export function createServer(pool) {
         return;
       }
 
+      // Non-API GETs: serve the built SPA when dist/ exists (production container).
+      if (req.method === 'GET' && !url.pathname.startsWith('/api/')) {
+        const served = await serveStatic(req, res, url.pathname, corsHeadersFor(req));
+        if (served) return;
+        sendJson(res, 404, { error: 'not found' });
+        return;
+      }
       sendJson(res, 404, { error: 'not found' });
     } catch (e) {
-      sendJson(res, 500, { error: e.message });
+      if (e.code === 'BODY_TOO_LARGE' || e.message === 'body too large') { sendJson(res, 413, { error: 'payload too large' }, req); return; }
+      sendJson(res, 500, { error: e.message }, req);
     }
   });
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
+  try { assertProductionConfig(); }
+  catch (e) { console.error(`[fatal] ${e.message}`); process.exit(1); }
   const port = Number(process.env.PORT || 8787);
   const pool = createPool();
-  const server = createServer(pool).listen(port, '127.0.0.1', () => {
-    console.log(`sample_setu sync API on http://127.0.0.1:${port} (db ${DATABASE_URL.replace(/:[^:@/]+@/, ':***@')})`);
+  const host = process.env.HOST || '127.0.0.1'; // 0.0.0.0 inside containers
+  const server = createServer(pool).listen(port, host, () => {
+    console.log(`sample_setu sync API on http://${host}:${port} (db ${DATABASE_URL.replace(/:[^:@/]+@/, ':***@')})`);
   });
   const worker = startWorker(pool);
   const shutdown = async () => { worker.stop(); server.close(); await pool.end(); process.exit(0); };

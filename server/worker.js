@@ -2,6 +2,7 @@
 // runSlaSweep is idempotent: UNIQUE(specimen_id, alert_type) dedupes alerts,
 // and notifications are queued only for newly-created alerts.
 import { raiseAlert, dispatchOutbox } from './notify.js';
+import { dispatchLimsExports } from './interop.js';
 
 export async function runSlaSweep(pool, { now = Date.now(), warnHours = 6, breachHours = 24 } = {}) {
   const client = await pool.connect();
@@ -72,9 +73,12 @@ export async function runSlaSweep(pool, { now = Date.now(), warnHours = 6, breac
     }
 
     // Retry any queued/failed notifications from earlier sweeps.
-    const disp = await dispatchOutbox(client).catch(() => ({ attempted: 0, sent: 0, failed: 0 }));
+    const disp = await dispatchOutbox(client, { now: () => now }).catch(() => ({ attempted: 0, sent: 0, failed: 0 }));
+    const limsDisp = await dispatchLimsExports(client, { now: () => now }).catch(() => ({ attempted: 0, sent: 0, failed: 0 }));
     await client.query('COMMIT');
     out.dispatched = disp.sent;
+    out.limsRetried = limsDisp.attempted;
+    out.limsSent = limsDisp.sent;
     return out;
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch {}
