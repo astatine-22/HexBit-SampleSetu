@@ -13,14 +13,25 @@ export function hashPassword(password) {
   return `${salt.toString('hex')}:${scryptSync(password, salt, 64).toString('hex')}`;
 }
 
-/** Canonical Indian phone form (+91XXXXXXXXXX) so 98765 43210, +91… and
- *  email-style identifiers never collide in a lookup by accident. */
+/** Canonical Indian phone form (+91XXXXXXXXXX) for mobiles and STD landlines.
+ *  Accepts 9876543210, 09876543210, +91 98765 43210, 079-23241234,
+ *  0771-2234567, 91 79 23241234 … and rejects short/junk digit strings. */
 export function normalizePhone(input) {
-  const digits = String(input || '').replace(/\D/g, '');
+  let digits = String(input || '').replace(/\D/g, '');
   if (!digits) return '';
-  if (digits.length === 10) return `+91${digits}`;
-  if (digits.length === 12 && digits.startsWith('91')) return `+${digits}`;
-  return `+${digits}`;
+  // International access prefix: 0091… → 91…
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  // Already country-coded: 91 + 9–10 national digits.
+  if (digits.startsWith('91') && (digits.length === 11 || digits.length === 12)) {
+    return `+${digits}`;
+  }
+  // Trunk 0 for mobile or STD landline: 0 + 9–10 national digits.
+  if (digits.startsWith('0') && (digits.length === 10 || digits.length === 11)) {
+    return `+91${digits.slice(1)}`;
+  }
+  // Plain 10-digit mobile number.
+  if (/^[6-9]\d{9}$/.test(digits)) return `+91${digits}`;
+  return '';
 }
 
 /** Invite codes are 8 characters from an unambiguous alphabet; stored only as SHA-256. */

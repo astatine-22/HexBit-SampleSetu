@@ -6,13 +6,15 @@ import { hexToBytes } from '../src/lib/sha256.js';
 import { createPool, createServer } from '../server/index.js';
 import { seedUsers, DEMO_PASSWORD } from '../server/seed.js';
 import { migrate } from '../server/migrate.js';
-import { verifyJwt, hashInviteCode } from '../server/auth.js';
-import { createRateLimiter } from '../server/security.js';
+import { verifyJwt, hashInviteCode, normalizePhone } from '../server/auth.js';
+import { createRateLimiter, signSmsWebhook, DEV_SMS_WEBHOOK_SECRET } from '../server/security.js';
+import { ensureTestDb, testDbUrl } from './_db.js';
 
-const URL_DB = process.env.DATABASE_URL || 'postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu';
+let URL_DB = testDbUrl();
 let pool, dbOk = false, base, server;
 
 before(async () => {
+  try { URL_DB = await ensureTestDb(); } catch (e) { console.log(`# test DB unavailable: ${e.message}`); }
   pool = createPool(URL_DB);
   try { await pool.query('SELECT 1'); dbOk = true; }
   catch (e) { console.log(`# invites-auth tests SKIPPED: ${e.message}`); }
@@ -53,6 +55,9 @@ test('login accepts email or phone; password check; pathologist TOTP step-up', a
   const byEmail = await login('asha.verma@dharampur.sample-setu');
   assert.equal(byEmail.status, 200, JSON.stringify(byEmail.body));
   assert.equal(byEmail.body.user.role, 'PHC_STAFF');
+  assert.equal(byEmail.body.user.name, 'Asha Verma');
+  assert.equal(byEmail.body.user.facility_code, 'R-DHR-0001');
+  assert.equal(byEmail.body.user.phone, '+919876543210');
   assert.equal(byEmail.body.requires_2fa, false);
 
   const byPhone = await login('9876543210');
@@ -61,6 +66,29 @@ test('login accepts email or phone; password check; pathologist TOTP step-up', a
 
   const byIntlPhone = await login('+91 98765 43210');
   assert.equal(byIntlPhone.status, 200, JSON.stringify(byIntlPhone.body));
+
+  // Indian mobile + STD landline normalisation.
+  assert.equal(normalizePhone('9876543210'), '+919876543210');
+  assert.equal(normalizePhone('09876543210'), '+919876543210');
+  assert.equal(normalizePhone('919876543210'), '+919876543210');
+  assert.equal(normalizePhone('079-23241234'), '+917923241234');
+  assert.equal(normalizePhone('+91 79 23241234'), '+917923241234');
+  assert.equal(normalizePhone('0771-2234567'), '+917712234567');
+  assert.equal(normalizePhone('123'), '', 'junk short numbers rejected');
+  assert.equal(normalizePhone('079-2324'), '', 'unrealistically short landline rejected');
+
+  await pool.query(
+    `INSERT INTO users (user_id,email,password_hash,role,facility_id,district_id,phone)
+     VALUES ('u-landline','landline@dharampur.sample-setu',
+             (SELECT password_hash FROM users WHERE user_id='u-asha-phc'),
+             'PHC_STAFF','Dharampur CHC','Chhattisgarh','+917923241234')
+     ON CONFLICT (user_id) DO NOTHING`);
+  const landline = await login('079-23241234', DEMO_PASSWORD, 'dev-landline');
+  assert.equal(landline.status, 200, JSON.stringify(landline.body));
+  assert.equal(landline.body.user.user_id, 'u-landline');
+  const landlineIntl = await login('+91 79 23241234', DEMO_PASSWORD, 'dev-landline-intl');
+  assert.equal(landlineIntl.status, 200, JSON.stringify(landlineIntl.body));
+  assert.equal(landlineIntl.body.user.user_id, 'u-landline');
 
   const legacy = await legacyLogin('asha.verma@dharampur.sample-setu');
   assert.equal(legacy.status, 200, 'legacy {email} must stay backward-compatible');
@@ -101,6 +129,8 @@ test('single-use invite: admin creates, preview is read-only, activation locks r
   const ownActivated = await call('POST', '/api/auth/activate',
     { code: ownFacility.body.code, password: 'PHCNurse@123', device_id: 'dev-own-phc' });
   assert.equal(ownActivated.status, 200, JSON.stringify(ownActivated.body));
+  assert.equal(ownActivated.body.user.name, 'Dharampur Nurse');
+  assert.match(ownActivated.body.user.facility_code, /^R-[A-Z0-9]{3}-[0-9A-HJKMNP-TV-Z]{4}$/);
   assert.match(ownActivated.body.user.email, /@staff\.sample-setu$/, 'phone-only invite gets a synthetic login email');
   const phoneOnly = await login('9800000004', 'PHCNurse@123');
   assert.equal(phoneOnly.status, 200, JSON.stringify(phoneOnly.body));
@@ -145,6 +175,44 @@ test('single-use invite: admin creates, preview is read-only, activation locks r
     [hashInviteCode(expiredCode)]);
   assert.equal((await call('GET', `/api/auth/invite/${expiredCode}`)).status, 410);
   assert.equal((await call('POST', '/api/auth/activate', { code: expiredCode, password: 'Expired@123', device_id: 'dev-expired' })).status, 410);
+});
+
+test('DISTRICT_ADMIN provisions an sms_only courier usable from SMS inbound with no password', async (t) => {
+  if (!await reset(t)) return;
+  const admin = (await legacyLogin('k.das@district.sample-setu')).body;
+
+  // Only couriers can be sms_only.
+  const wrongRole = await call('POST', '/api/admin/invites',
+    { name: 'Not Courier', phone: '+919800000051', role: 'LAB_TECH', facility_id: 'District Lab', sms_only: true }, admin.token);
+  assert.equal(wrongRole.status, 400);
+
+  const created = await call('POST', '/api/admin/invites',
+    { name: 'SMS Courier', phone: '+919800000052', role: 'COURIER', facility_id: 'Dhamtari District Referral Lab', sms_only: true }, admin.token);
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.equal(created.body.sms_only, true);
+  assert.equal(created.body.user.phone, '+919800000052');
+  assert.equal(created.body.user.role, 'COURIER');
+  assert.ok(!created.body.code, 'no invite code for an SMS-only courier');
+
+  const row = (await pool.query("SELECT * FROM users WHERE phone='+919800000052'")).rows[0];
+  assert.ok(row, 'courier user row exists');
+  assert.equal(row.sms_only, true);
+  assert.equal(row.active, true);
+  assert.ok(row.password_hash, 'an unusable hash is stored, not a known password');
+
+  // Phone login must not work: no password was ever issued.
+  assert.equal((await login('9800000052', DEMO_PASSWORD)).status, 401);
+
+  // But the number is recognised by the SMS gateway (command error, not unknown phone).
+  const raw = JSON.stringify({ from_phone: '+919800000052', text: 'PING' });
+  const r = await fetch(`${base}/api/sms/inbound`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Webhook-Signature': signSmsWebhook(DEV_SMS_WEBHOOK_SECRET, raw) },
+    body: raw,
+  });
+  const body = await r.json();
+  assert.equal(r.status, 400);
+  assert.match(body.sms, /unknown command/i, 'registered phone reaches command handling');
 });
 
 test('pathologist invite returns TOTP setup secret; auto-generated PAT stores encrypted PII', async (t) => {

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
 import pg from 'pg';
 import { syncBatch, canonicalOf } from './sync.js';
-import { hashEvent, GENESIS, validatePidCheck } from '../src/lib/domain.js';
+import { hashEvent, GENESIS, validatePidCheck, CROCKFORD_ALPHABET } from '../src/lib/domain.js';
 import { sha256Hex } from '../src/lib/sha256.js';
 import { hmacHex } from './auth.js';
 import { runSlaSweep, startWorker } from './worker.js';
@@ -120,11 +120,66 @@ async function userFromRequest(pool, req) {
   if (!m) return null;
   const claims = verifyJwt(m[1]);
   if (!claims) return null;
-  const user = (await pool.query('SELECT user_id, email, role, facility_id, district_id, totp_2fa_secret, active FROM users WHERE user_id=$1', [claims.user_id])).rows[0];
+  const user = (await pool.query('SELECT user_id, name, email, phone, role, facility_id, district_id, facility_code, totp_2fa_secret, active, actor_token, hpr_id, languages_known, sms_only, device_channel, allowed_signature_type FROM users WHERE user_id=$1', [claims.user_id])).rows[0];
   if (!user || !user.active) return null;
   return user;
 }
-const publicUser = u => ({ user_id: u.user_id, email: u.email, role: u.role, facility_id: u.facility_id, district_id: u.district_id });
+const publicUser = u => ({
+  user_id: u.user_id, name: u.name || null, email: u.email, phone: u.phone || null, role: u.role,
+  facility_id: u.facility_id, district_id: u.district_id, facility_code: u.facility_code || null,
+  actor_token: u.actor_token || null, hpr_id: u.hpr_id || null,
+  languages_known: u.languages_known || null, sms_only: u.sms_only === true,
+  device_channel: u.device_channel || null, allowed_signature_type: u.allowed_signature_type || null,
+});
+
+const facilityRoleFor = type => (type === 'PHC' ? 'PHC_STAFF' : type === 'LAB' ? 'LAB_TECH' : null);
+const facilityEmailFor = phone => `${String(phone || '').replace(/\D/g, '')}@facility.sample-setu`;
+const newFacilityRequestId = () => `REQ-${randomBytes(2).toString('hex').toUpperCase()}`;
+
+/** 3-char Crockford-safe district code: GONDIA → GND, BASTAR → BST. */
+function districtFacilityCode(district) {
+  const cleaned = String(district || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const safe = [...cleaned].filter(ch => CROCKFORD_ALPHABET.includes(ch)).join('');
+  return (safe + 'DST').slice(0, 3);
+}
+function normalizeGovtFacilityId(raw) {
+  return String(raw || '').trim().toUpperCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+function randomCrockfordSuffix(length = 4) {
+  const bytes = randomBytes(length);
+  return Array.from(bytes, b => CROCKFORD_ALPHABET[b % CROCKFORD_ALPHABET.length]).join('');
+}
+async function upsertOnboardedFacility(db, { facility_code, facility_name, facility_type, district_block, state = 'Chhattisgarh', hfr_id = null }) {
+  const facility_id = `FAC-${facility_code}`;
+  await db.query(
+    `INSERT INTO facilities
+       (facility_id,facility_code,facility_name,facility_type,block_district,state,
+        registration_regime,registration_status,last_verified_date,hfr_id,bmw_cbwtf_tieup)
+     VALUES ($1,$2,$3,$4,$5,$6,'Public self-registration','Active',$7,$8,'')
+     ON CONFLICT (facility_id) DO UPDATE SET
+       facility_code=EXCLUDED.facility_code, facility_name=EXCLUDED.facility_name,
+       facility_type=EXCLUDED.facility_type, block_district=EXCLUDED.block_district,
+       state=EXCLUDED.state, registration_status=EXCLUDED.registration_status,
+       last_verified_date=EXCLUDED.last_verified_date, hfr_id=EXCLUDED.hfr_id`,
+    [facility_id, facility_code, facility_name, facility_type, district_block, state,
+     new Date().toISOString().slice(0, 10), hfr_id]);
+}
+
+async function allocateFacilityCode(pool, facilityType, district) {
+  const prefix = facilityType === 'LAB' ? 'L' : 'R';
+  const districtCode = districtFacilityCode(district);
+  for (let i = 0; i < 60; i++) {
+    const code = `${prefix}-${districtCode}-${randomCrockfordSuffix(4)}`;
+    const used = await pool.query('SELECT 1 FROM facility_requests WHERE facility_code=$1 LIMIT 1', [code]);
+    if (!used.rowCount) return code;
+  }
+  // Fallback keeps the required shape even in an extraordinarily crowded demo.
+  return `${prefix}-${districtCode}-${randomCrockfordSuffix(4)}`;
+}
 
 
 async function chainHead(pool) {
@@ -218,6 +273,162 @@ export function createServer(pool, opts = {}) {
         return;
       }
 
+      // ---- Stage 16: public system status + one-time bootstrap ----
+      if (req.method === 'GET' && url.pathname === '/api/system/status') {
+        let count = 0;
+        try { count = (await pool.query('SELECT COUNT(*)::int AS count FROM users')).rows[0].count; }
+        catch { count = 0; }
+        sendJson(res, 200, {
+          initialized: count > 0,
+          autoApproveFacilities: env.AUTO_APPROVE_FACILITIES === 'true',
+          demoMode: env.DEMO_MODE === 'true',
+        });
+        return;
+      }
+
+      // ---- Stage 1: public reference catalog + facility directory (no PII) ----
+      if (req.method === 'GET' && url.pathname === '/api/catalog') {
+        const rows = (await pool.query('SELECT rule_json, catalog_version FROM test_catalog ORDER BY test_id')).rows;
+        const reasons = (await pool.query(
+          'SELECT code, reason, applies_to, system_flag_behaviour, required_decision_maker, required_follow_up FROM rejection_reasons ORDER BY code')).rows;
+        sendJson(res, 200, {
+          catalogVersion: rows[0]?.catalog_version || '2026.12-r1',
+          tests: rows.map(r => r.rule_json),
+          rejectionReasons: reasons,
+        });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/facilities') {
+        const rows = (await pool.query(
+          `SELECT facility_id, facility_code, facility_name, facility_type, block_district, state,
+                  registration_regime, registration_status, last_verified_date, hfr_id, bmw_cbwtf_tieup, created_at
+             FROM facilities ORDER BY facility_id`)).rows;
+        sendJson(res, 200, { facilities: rows });
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/system/bootstrap') {
+        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        // Lock permanently after the first user, even if this request's payload
+        // is otherwise invalid.
+        let preCount = 0;
+        try { preCount = (await pool.query('SELECT COUNT(*)::int AS count FROM users')).rows[0].count; }
+        catch { preCount = 0; }
+        if (preCount > 0) { sendJson(res, 409, { error: 'instance already initialized' }); return; }
+        const name = String(b.name || '').trim();
+        const phone = normalizePhone(b.phone);
+        const email = String(b.email || '').trim().toLowerCase();
+        const password = String(b.password || '');
+        const district_id = String(b.district_id || '').trim();
+        const facility_id = String(b.facility_id || '').trim();
+        if (!name || !phone || !email || !password || !district_id || !facility_id) {
+          sendJson(res, 400, { error: 'name, phone, email, password, district_id and facility_id required' }); return;
+        }
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { sendJson(res, 400, { error: 'invalid email' }); return; }
+        if (password.length < 8) { sendJson(res, 400, { error: 'password must be at least 8 characters' }); return; }
+        const client = await pool.connect();
+        let committed = false;
+        try {
+          await client.query('BEGIN');
+          await client.query('LOCK TABLE users IN EXCLUSIVE MODE');
+          const count = (await client.query('SELECT COUNT(*)::int AS count FROM users')).rows[0].count;
+          if (count > 0) { await client.query('ROLLBACK'); sendJson(res, 409, { error: 'instance already initialized' }); return; }
+          const exists = (await client.query('SELECT user_id FROM users WHERE lower(email)=lower($1) OR phone=$2 LIMIT 1', [email, phone])).rows[0];
+          if (exists) { await client.query('ROLLBACK'); sendJson(res, 409, { error: 'account already exists' }); return; }
+          const user_id = `u-${randomBytes(6).toString('hex')}`;
+          const facility_code = await allocateFacilityCode(client, 'PHC', district_id || facility_id);
+          await client.query(
+            `INSERT INTO users (user_id,name,email,password_hash,role,facility_id,district_id,facility_code,phone,active)
+             VALUES ($1,$2,$3,$4,'DISTRICT_ADMIN',$5,$6,$7,$8,TRUE)`,
+            [user_id, name, email, hashPassword(password), facility_id, district_id, facility_code, phone]);
+          const dev = await provisionDevice(client, { user_id, facility_id, device_id: b.device_id || undefined });
+          if (dev.error) { await client.query('ROLLBACK'); sendJson(res, dev.status || 403, { error: dev.error }); return; }
+          const userRow = { user_id, name, email, phone, role: 'DISTRICT_ADMIN', facility_id, district_id, facility_code };
+          await client.query('COMMIT'); committed = true;
+          sendJson(res, 200, {
+            initialized: true, user: publicUser(userRow), token: signJwt(userRow),
+            device: { device_id: dev.device_id, secret_hex: dev.secret_hex },
+          });
+        } catch (e) {
+          if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
+          sendJson(res, 500, { error: e.code === '23505' ? 'account already exists' : 'bootstrap failed' });
+        } finally { try { client.release(); } catch {} }
+        return;
+      }
+
+      // Public facility onboarding (PHC head → PHC_STAFF, lab head → LAB_TECH).
+      // Pending requests never touch users until a District Admin approves them.
+      if (req.method === 'POST' && url.pathname === '/api/facilities/register') {
+        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        const facility_type = String(b.facility_type || '').trim().toUpperCase();
+        const facility_name = String(b.facility_name || '').trim();
+        const district_block = String(b.district_block || '').trim();
+        const providedFacilityCode = normalizeGovtFacilityId(
+          b.facility_code ?? b.facilityCode ?? b.govt_id ?? b.govtId ?? b.hfr_id ?? b.hfrId,
+        );
+        const head_name = String(b.head_name || '').trim();
+        const phone = normalizePhone(b.phone);
+        const password = String(b.password || '');
+        if (!['PHC', 'LAB'].includes(facility_type)) { sendJson(res, 400, { error: 'facility_type must be PHC or LAB' }); return; }
+        if (!facility_name || !district_block || !head_name || !phone || !password) {
+          sendJson(res, 400, { error: 'facility_name, district_block, head_name, phone and password required' }); return;
+        }
+        if (password.length < 8) { sendJson(res, 400, { error: 'password must be at least 8 characters' }); return; }
+        const facility_code = providedFacilityCode || await allocateFacilityCode(pool, facility_type, district_block);
+        const role = facilityRoleFor(facility_type);
+        const existing = (await pool.query('SELECT user_id FROM users WHERE phone=$1 LIMIT 1', [phone])).rows[0];
+        if (existing) { sendJson(res, 409, { error: 'phone number already registered' }); return; }
+        const password_hash = hashPassword(password);
+        if (env.AUTO_APPROVE_FACILITIES === 'true') {
+          const client = await pool.connect();
+          let committed = false;
+          try {
+            await client.query('BEGIN');
+            const again = (await client.query('SELECT user_id FROM users WHERE phone=$1 LIMIT 1', [phone])).rows[0];
+            if (again) { await client.query('ROLLBACK'); sendJson(res, 409, { error: 'phone number already registered' }); return; }
+            const user_id = `u-${randomBytes(6).toString('hex')}`;
+            const email = facilityEmailFor(phone);
+            await client.query(
+              `INSERT INTO users (user_id,name,email,password_hash,role,facility_id,district_id,facility_code,phone,active)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE)`,
+              [user_id, head_name, email, password_hash, role, facility_name, district_block, facility_code, phone]);
+            const dev = await provisionDevice(client, { user_id, facility_id: facility_name, device_id: b.device_id || undefined });
+            if (dev.error) { await client.query('ROLLBACK'); sendJson(res, dev.status || 403, { error: dev.error }); return; }
+            await upsertOnboardedFacility(client, {
+              facility_code, facility_name, facility_type, district_block,
+              state: b.state || 'Chhattisgarh',
+              hfr_id: providedFacilityCode && !/^[RL]-[A-Z0-9]{3}-[0-9A-HJKMNP-TV-Z]{4}$/.test(providedFacilityCode) ? providedFacilityCode : null,
+            });
+            const userRow = { user_id, name: head_name, email, phone, role, facility_id: facility_name, district_id: district_block, facility_code };
+            await client.query('COMMIT'); committed = true;
+            sendJson(res, 201, {
+              status: 'APPROVED', user: publicUser(userRow), token: signJwt(userRow),
+              device: { device_id: dev.device_id, secret_hex: dev.secret_hex },
+              facility_id: facility_name, facility_type, facility_code,
+            });
+          } catch (e) {
+            if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
+            sendJson(res, 500, { error: e.code === '23505' ? 'phone number already registered' : 'facility registration failed' });
+          } finally { try { client.release(); } catch {} }
+          return;
+        }
+        let request_id = null, inserted = false;
+        for (let i = 0; i < 5 && !inserted; i++) {
+          request_id = newFacilityRequestId();
+          const r = await pool.query(
+            `INSERT INTO facility_requests
+               (request_id,facility_type,facility_name,district_block,facility_code,head_name,phone,password_hash)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (request_id) DO NOTHING`,
+            [request_id, facility_type, facility_name, district_block, facility_code, head_name, phone, password_hash]);
+          inserted = r.rowCount === 1;
+        }
+        if (!inserted) { sendJson(res, 500, { error: 'could not allocate request id' }); return; }
+        sendJson(res, 202, {
+          status: 'PENDING_APPROVAL', request_id, facility_type, facility_name, facility_code,
+        });
+        return;
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/auth/login') {
         let b; try { b = await readJson(req); } catch (e) { sendJson(res, e.code === 'BODY_TOO_LARGE' ? 413 : 400, { error: e.code === 'BODY_TOO_LARGE' ? 'payload too large' : 'invalid JSON' }); return; }
         const identifier = String(b.identifier ?? b.email ?? '').trim();
@@ -229,9 +440,29 @@ export function createServer(pool, opts = {}) {
         const isEmail = identifier.includes('@');
         const phone = isEmail ? '' : normalizePhone(identifier);
         const user = (await pool.query(
-          'SELECT * FROM users WHERE lower(email)=lower($1) OR ($2 <> \'\' AND phone=$2) LIMIT 1',
+          'SELECT * FROM users WHERE lower(email)=lower($1) OR user_id=$1 OR ($2 <> \'\' AND phone=$2) LIMIT 1',
           [identifier, phone])).rows[0];
-        if (!user || !user.active || !verifyPassword(b.password || '', user.password_hash)) {
+        if (!user) {
+          // A pending/rejected facility head is not a user yet. Reveal the
+          // request status only when the supplied password matches its hash.
+          if (phone) {
+            const request = (await pool.query(
+              'SELECT request_id, status, password_hash FROM facility_requests WHERE phone=$1 ORDER BY created_at DESC LIMIT 1',
+              [phone])).rows[0];
+            if (request && verifyPassword(b.password || '', request.password_hash)) {
+              if (request.status === 'PENDING_APPROVAL') {
+                sendJson(res, 403, { error: `Registration pending (${request.request_id}) — awaiting District Admin approval.` });
+                return;
+              }
+              if (request.status === 'REJECTED') {
+                sendJson(res, 403, { error: `Facility registration (${request.request_id}) was rejected by District Admin.` });
+                return;
+              }
+            }
+          }
+          sendJson(res, 401, { error: 'invalid credentials' }); return;
+        }
+        if (!user.active || !verifyPassword(b.password || '', user.password_hash)) {
           sendJson(res, 401, { error: 'invalid credentials' }); return;
         }
         let requires2fa = user.role === 'PATHOLOGIST';
@@ -313,13 +544,15 @@ export function createServer(pool, opts = {}) {
           if (!used.rowCount) { await client.query('ROLLBACK'); sendJson(res, 410, { error: 'invite already used' }); return; }
           const user_id = `u-${randomBytes(6).toString('hex')}`;
           const totpSecret = inv.role === 'PATHOLOGIST' ? randomBytes(32).toString('hex') : null;
+          const facilityType = ['LAB_TECH', 'PATHOLOGIST'].includes(inv.role) ? 'LAB' : 'PHC';
+          const facility_code = await allocateFacilityCode(client, facilityType, inv.district_id || inv.facility_id);
           await client.query(
-            `INSERT INTO users (user_id,email,password_hash,role,facility_id,district_id,totp_2fa_secret,phone)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-            [user_id, email, hashPassword(password), inv.role, inv.facility_id, inv.district_id, totpSecret, inv.phone]);
+            `INSERT INTO users (user_id,name,email,password_hash,role,facility_id,district_id,facility_code,totp_2fa_secret,phone)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+            [user_id, inv.name, email, hashPassword(password), inv.role, inv.facility_id, inv.district_id, facility_code, totpSecret, inv.phone]);
           const dev = await provisionDevice(client, { user_id, facility_id: inv.facility_id, device_id });
           if (dev.error) { await client.query('ROLLBACK'); sendJson(res, dev.status || 403, { error: dev.error }); return; }
-          const userRow = { user_id, email, role: inv.role, facility_id: inv.facility_id, district_id: inv.district_id };
+          const userRow = { user_id, name: inv.name, email, phone: inv.phone, role: inv.role, facility_id: inv.facility_id, district_id: inv.district_id, facility_code };
           await client.query('COMMIT'); committed = true;
           sendJson(res, 200, {
             token: signJwt(userRow), user: publicUser(userRow),
@@ -361,6 +594,30 @@ export function createServer(pool, opts = {}) {
         }
         const district_id = String(b.district_id || admin.district_id || '').trim();
         if (!district_id) { sendJson(res, 400, { error: 'district_id required' }); return; }
+
+        // SMS-only couriers: register the phone directly — no password, invite
+        // or device — so a 2G feature phone can use /api/sms/inbound at once.
+        if (b.sms_only === true) {
+          if (role !== 'COURIER') { sendJson(res, 400, { error: 'sms_only is only valid for COURIER' }); return; }
+          const existing = await pool.query('SELECT user_id FROM users WHERE phone=$1 AND active=TRUE LIMIT 1', [phone]);
+          if (existing.rows.length) { sendJson(res, 409, { error: 'this phone number is already registered' }); return; }
+          const user_id = `u-sms-${randomBytes(6).toString('hex')}`;
+          const email = `courier-${phone.replace(/\D/g, '')}-${randomBytes(3).toString('hex')}@sms.sample-setu`;
+          const facility_code = await allocateFacilityCode(pool, 'PHC', district_id);
+          await pool.query(
+            `INSERT INTO users (user_id,name,email,password_hash,role,facility_id,district_id,facility_code,phone,active,sms_only)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,TRUE)`,
+            [user_id, name, email, hashPassword(randomBytes(24).toString('hex')), role, facility_id, district_id, facility_code, phone]);
+          sendJson(res, 200, {
+            sms_only: true,
+            name, phone, role, facility_id,
+            user: { user_id, name, email, phone, role, facility_id, district_id, facility_code },
+            commands: ['HANDOFF <ID> <TOTP>', 'DELAY <ID> BREAKDOWN|ROAD|DELAY|COLDBOX [landmark]'],
+            note: 'No password or invite. This number is immediately usable on POST /api/sms/inbound.',
+          });
+          return;
+        }
+
         const expires_at = new Date(nowFn() + 48 * 3600 * 1000);
         let code = null, inserted = false;
         for (let i = 0; i < 5 && !inserted; i++) {
@@ -384,6 +641,84 @@ export function createServer(pool, opts = {}) {
         const user = await userFromRequest(pool, req);
         if (!user) { sendJson(res, 401, { error: 'missing/invalid token' }); return; }
         sendJson(res, 200, { user: publicUser(user) });
+        return;
+      }
+
+      // ---- Stage 16: District Admin facility approval queue ----
+      if (req.method === 'GET' && url.pathname === '/api/admin/facility-requests') {
+        const admin = await userFromRequest(pool, req);
+        if (!admin) { sendJson(res, 401, { error: 'missing/invalid token' }); return; }
+        if (admin.role !== 'DISTRICT_ADMIN') { sendJson(res, 403, { error: 'only DISTRICT_ADMIN may review facility requests' }); return; }
+        const { rows } = await pool.query(
+          `SELECT request_id, facility_type, facility_name, district_block, facility_code,
+                  head_name, phone, status, reviewed_by, reviewed_at, created_at
+             FROM facility_requests ORDER BY created_at DESC, request_id ASC`);
+        sendJson(res, 200, { requests: rows });
+        return;
+      }
+
+      const facilityReviewMatch = url.pathname.match(/^\/api\/admin\/facility-requests\/([^/]+)\/(approve|reject)$/);
+      if (req.method === 'POST' && facilityReviewMatch) {
+        const admin = await userFromRequest(pool, req);
+        if (!admin) { sendJson(res, 401, { error: 'missing/invalid token' }); return; }
+        if (admin.role !== 'DISTRICT_ADMIN') { sendJson(res, 403, { error: 'only DISTRICT_ADMIN may review facility requests' }); return; }
+        const request_id = decodeURIComponent(facilityReviewMatch[1]);
+        const action = facilityReviewMatch[2];
+        const client = await pool.connect();
+        let committed = false;
+        try {
+          await client.query('BEGIN');
+          const reqRow = (await client.query('SELECT * FROM facility_requests WHERE request_id=$1 FOR UPDATE', [request_id])).rows[0];
+          if (!reqRow) { await client.query('ROLLBACK'); sendJson(res, 404, { error: 'facility request not found' }); return; }
+          if (reqRow.status !== 'PENDING_APPROVAL') {
+            await client.query('ROLLBACK');
+            sendJson(res, 409, { error: `request already ${reqRow.status.toLowerCase()}`, status: reqRow.status });
+            return;
+          }
+          if (action === 'reject') {
+            await client.query(
+              "UPDATE facility_requests SET status='REJECTED', reviewed_by=$2, reviewed_at=NOW() WHERE request_id=$1",
+              [request_id, admin.email]);
+            await client.query('COMMIT'); committed = true;
+            sendJson(res, 200, { ok: true, request_id, status: 'REJECTED' });
+            return;
+          }
+          const role = facilityRoleFor(reqRow.facility_type);
+          if (!role) { await client.query('ROLLBACK'); sendJson(res, 400, { error: 'invalid facility_type on request' }); return; }
+          const exists = (await client.query('SELECT user_id FROM users WHERE phone=$1 LIMIT 1', [reqRow.phone])).rows[0];
+          if (exists) { await client.query('ROLLBACK'); sendJson(res, 409, { error: 'phone number already registered' }); return; }
+          const user_id = `u-${randomBytes(6).toString('hex')}`;
+          const email = facilityEmailFor(reqRow.phone);
+          await client.query(
+            `INSERT INTO users (user_id,name,email,password_hash,role,facility_id,district_id,facility_code,phone,active)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE)`,
+            [user_id, reqRow.head_name, email, reqRow.password_hash, role, reqRow.facility_name, reqRow.district_block, reqRow.facility_code, reqRow.phone]);
+          await client.query(
+            "UPDATE facility_requests SET status='APPROVED', reviewed_by=$2, reviewed_at=NOW() WHERE request_id=$1",
+            [request_id, admin.email]);
+          await upsertOnboardedFacility(client, {
+            facility_code: reqRow.facility_code,
+            facility_name: reqRow.facility_name,
+            facility_type: reqRow.facility_type,
+            district_block: reqRow.district_block,
+            state: 'Chhattisgarh',
+            hfr_id: /^[RL]-[A-Z0-9]{3}-[0-9A-HJKMNP-TV-Z]{4}$/.test(reqRow.facility_code) ? null : reqRow.facility_code,
+          });
+          await client.query('COMMIT'); committed = true;
+          const userRow = {
+            user_id, name: reqRow.head_name, email, phone: reqRow.phone, role,
+            facility_id: reqRow.facility_name, district_id: reqRow.district_block,
+            facility_code: reqRow.facility_code,
+          };
+          sendJson(res, 200, {
+            ok: true, request_id, user_id, role,
+            facility_id: reqRow.facility_name, facility_code: reqRow.facility_code,
+            user: publicUser(userRow),
+          });
+        } catch (e) {
+          if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
+          sendJson(res, 500, { error: e.code === '23505' ? 'phone number already registered' : 'facility review failed' });
+        } finally { try { client.release(); } catch {} }
         return;
       }
 

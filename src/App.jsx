@@ -4,18 +4,23 @@ import Landing from './components/Landing.jsx';
 import Dashboard from './components/Dashboard.jsx';
 import AuthScreen from './components/AuthScreen.jsx';
 
-function EntryGate({ goHome }) {
+function EntryGate({ goHome, initialMode }) {
   const { auth } = useStore();
-  return auth ? <Dashboard goHome={goHome}/> : <AuthScreen goHome={goHome}/>;
+  return auth ? <Dashboard goHome={goHome}/> : <AuthScreen goHome={goHome} initialMode={initialMode}/>;
 }
 
 export default function App() {
   const [view, setView] = useState('landing');
+  const [entryMode, setEntryMode] = useState('staff');
   return (
     <StoreProvider>
       {view === 'landing'
-        ? <Landing goDemo={() => { setView('demo'); window.scrollTo(0,0); }}/>
-        : <EntryGate goHome={() => { setView('landing'); window.scrollTo(0,0); }}/>}
+        ? <Landing goDemo={(mode) => {
+            setEntryMode(typeof mode === 'string' ? mode : 'staff');
+            setView('demo');
+            window.scrollTo(0,0);
+          }}/>
+        : <EntryGate initialMode={entryMode} goHome={() => { setView('landing'); window.scrollTo(0,0); }}/>}
     </StoreProvider>
   );
 }

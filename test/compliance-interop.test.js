@@ -6,13 +6,15 @@ import { syncBatch } from '../server/sync.js';
 import { createPool, createServer } from '../server/index.js';
 import { seedUsers, DEMO_PASSWORD } from '../server/seed.js';
 import { hexToBytes } from '../src/lib/sha256.js';
+import { ensureTestDb, testDbUrl } from './_db.js';
 
-const URL_DB = process.env.DATABASE_URL || 'postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu';
+let URL_DB = testDbUrl();
 let pool, dbOk = false, base, server;
 let chain, syncedCount = 0;
 const ids = {};
 
 before(async () => {
+  try { URL_DB = await ensureTestDb(); } catch (e) { console.log(`# test DB unavailable: ${e.message}`); }
   pool = createPool(URL_DB);
   try { await pool.query('SELECT 1'); dbOk = true; } catch (e) { console.log(`# compliance tests SKIPPED: ${e.message}`); }
   if (!dbOk) return;

@@ -3,7 +3,7 @@ import { Logo, RealBarcode, RealQR, IconWifiOff, IconThermo } from './art.jsx';
 import { qrPayloadFor, nextHandoffStage, assessQrPayload } from '../lib/codes.js';
 import { ScannerModal, PrintLabelModal, JudgeGuide } from './tools.jsx';
 import { DemoDrawer } from './AuthScreen.jsx';
-import { useStore } from '../lib/store.jsx';
+import { useStore, DEMO_LOGIN, SERVER_ROLE, demoModeFromClient } from '../lib/store.jsx';
 import * as D from '../lib/domain.js';
 import { shortHash } from '../lib/sha256.js';
 
@@ -15,14 +15,27 @@ const ROLE_LABELS = {
   SUPERVISOR_MO: 'Supervising Clinician / MO',
   DISTRICT_ADMIN: 'District Admin / Auditor',
 };
+const PROFILE_TIER = {
+  PHC_STAFF: 'Field', COURIER: 'Field', LAB_TECH: 'Verification',
+  PATHOLOGIST: 'Verification', SUPERVISOR_MO: 'Oversight', DISTRICT_ADMIN: 'Oversight',
+};
 const qrFor = (spec, ledger, signKey = null) => qrPayloadFor({ id: spec.id, patCode: spec.patCode, stage: nextHandoffStage(spec), counter: spec.pendingOtpCounter ?? D.totpCounter(), prevHash: ledger.length ? ledger[ledger.length-1].hash : D.GENESIS, signKey });
 const fmt = ts => new Date(ts).toLocaleString(undefined, { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
 const BLOOD_GROUPS = ['Unknown', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
 const emptyPatientForm = () => ({
   name:'', age:'', dob:'', sex:'', phone:'', familyPhone:'', useFamilyPhone:false,
-  village:'', bloodGroup:'Unknown', abhaId:'', consent:false,
+  village:'', bloodGroup:'Unknown', abhaId:'', preferredLanguage:'', noticePreference:'', guardianName:'', consent:false,
 });
 const last4 = v => String(v || '').replace(/\D/g, '').slice(-4);
+/** CR-08: non-blocking amber note when a catalog facility's registration is lapsed/unclear. */
+function facilityRegistrationNote(name) {
+  const f = D.REFERENCE_FACILITIES.find(x => x.facility_name === name);
+  if (!f) return null;
+  const status = String(f.registration_status || '');
+  if (/^lapsed/i.test(status)) return `Facility registration: Lapsed${/\((.+)\)/.exec(status)?.[1] ? ` (${/\((.+)\)/.exec(status)[1]})` : ''} — verify renewal`;
+  if (/^unclear|pending/i.test(status)) return 'Facility registration: Unclear / pending — verify before dispatch';
+  return null;
+}
 const patientMeta = p => {
   if (!p) return '';
   const bits = [];
@@ -31,6 +44,21 @@ const patientMeta = p => {
   const phone4 = last4(p.phone);
   bits.push(phone4 ? `••••${phone4}` : '••••----');
   return bits.join(' • ');
+};
+/** Stage 3 rich details: source token, minor/guardian, language/notice, ABHA. */
+const patientRichMeta = (p, { includeReference = false } = {}) => {
+  if (!p) return [];
+  const bits = [];
+  if (p.sourceToken) bits.push(p.sourceToken);
+  const age = Number(p.age);
+  if (p.minorStatus === 'Minor' || (Number.isFinite(age) && age < 18 && p.minorStatus !== 'Adult')) {
+    bits.push(`Minor${p.guardianName ? ` · Guardian: ${p.guardianName}` : ''}`);
+  }
+  if (p.preferredLanguage) bits.push(p.preferredLanguage);
+  if (p.noticePreference) bits.push(p.noticePreference);
+  if (p.abhaStatus) bits.push(`ABHA Status: ${p.abhaStatus}`);
+  if (includeReference && p.referenceSeed) bits.push('Reference facility panel');
+  return bits;
 };
 
 export default function Dashboard({ goHome }) {
@@ -45,7 +73,8 @@ export default function Dashboard({ goHome }) {
 
 
   // forms
-  const [cForm, setCForm] = useState({ patCode:'', testType:D.TEST_TYPES[0], phc:D.PHCS[0], packTemp:'4.0', sealIntact:false, coldPackOk:false, volumeMl:'4', assignedLab:D.LABS[0], recollectionOf:'' });
+  const [cForm, setCForm] = useState({ patCode:'', testType:D.TEST_TYPES[0], phc:S.auth?.user?.facility_id || D.PHCS[0], packTemp:'4.0', sealIntact:false, coldPackOk:false, volumeMl:'4', assignedLab:D.LABS[0], recollectionOf:'' });
+  const [collectedResult, setCollectedResult] = useState(null);
   const [patientTab, setPatientTab] = useState('existing'); // 'existing' | 'new'
   const [patientQuery, setPatientQuery] = useState('');
   const [comboOpen, setComboOpen] = useState(false);
@@ -64,6 +93,9 @@ export default function Dashboard({ goHome }) {
   // FHIR/LIMS/BLE/metrics/backup diagnostics) are hidden by default for the
   // hackathon view; a technical judge opts in explicitly.
   const [showOps, setShowOps] = useState(false);
+  const [showProfile, setShowProfile] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [demoMode, setDemoMode] = useState(demoModeFromClient);
 
   // Route each signed-in staff member to their natural default workspace.
   useEffect(() => {
@@ -74,23 +106,30 @@ export default function Dashboard({ goHome }) {
       : 'specimens');
   }, [S.auth?.user?.role]);
 
-  const authUser = S.auth?.user;
-  const roleLabel = ROLE_LABELS[authUser?.role] || D.ROLES[state.role].label;
-  const facility = authUser?.facility_id || D.ROLES[state.role].home;
+  // Server DEMO_MODE=true also reveals the role switcher; otherwise opt in
+  // explicitly with ?demo=1.
+  useEffect(() => {
+    if (demoMode) return;
+    let alive = true;
+    fetch('/api/system/status', { signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(1500) : undefined })
+      .then(r => r.ok ? r.json() : null)
+      .then(body => { if (alive && body?.demoMode === true) setDemoMode(true); })
+      .catch(() => { /* default stays hidden */ });
+    return () => { alive = false; };
+  }, []);
 
-  // Existing patients come from the custody ledger (pseudonym only) plus the
-  // bounded local intake cache. Specimen/lab surfaces still see PAT-... only.
+  const authUser = S.auth?.user;
+  const effectiveRole = authUser?.role || SERVER_ROLE[state.role] || 'PHC_STAFF';
+  const roleLabel = ROLE_LABELS[effectiveRole] || D.ROLES[state.role].label;
+  const facility = authUser?.facility_id || D.ROLES[state.role].home;
+  const isOversightRole = ['SUPERVISOR_MO', 'DISTRICT_ADMIN'].includes(effectiveRole);
+
+  // Existing patients come only from real enrolled records (server feed or the
+  // local intake cache). Raw specimen ledger rows are pseudonymous history and
+  // must never masquerade as selectable patients in the intake dropdown.
   const canSeeFullName = ['collector','supervisor','auditor'].includes(state.role);
   const knownPatients = useMemo(() => {
     const map = new Map();
-    for (const s of [...state.specimens].reverse()) {
-      if (s?.patCode && !map.has(s.patCode)) {
-        map.set(s.patCode, {
-          code: s.patCode, name:'', maskedName:'', age:'', sex:'', village:'', phone:'',
-          ref:`${s.phc} · specimen ${s.id}`, source:'ledger',
-        });
-      }
-    }
     for (const p of S.patients || []) {
       if (!p?.code) continue;
       const prev = map.get(p.code) || {};
@@ -103,29 +142,81 @@ export default function Dashboard({ goHome }) {
         dob: p.dob || prev.dob || '', village: p.village || prev.village || '',
         phone: p.phone || prev.phone || '', familyOrAshaPhone: p.familyOrAshaPhone || '',
         bloodGroup: p.bloodGroup || 'Unknown', abhaId: p.abhaId || '',
+        abhaStatus: p.abhaStatus || prev.abhaStatus || '',
+        sourceToken: p.sourceToken || prev.sourceToken || '',
+        minorStatus: p.minorStatus || prev.minorStatus || '',
+        guardianName: p.guardianName || prev.guardianName || '',
+        preferredLanguage: p.preferredLanguage || prev.preferredLanguage || '',
+        noticePreference: p.noticePreference || prev.noticePreference || '',
+        homeFacility: p.homeFacility || prev.homeFacility || '',
         facility: p.facility || prev.facility || '', createdAt: p.createdAt || prev.createdAt,
         updatedAt: p.updatedAt || prev.updatedAt, lastUsedAt: p.lastUsedAt,
+        referenceSeed: p.referenceSeed === true,
         piiStored: p.piiStored, syncState: p.syncState,
-        ref: prev.ref || `${p.facility || 'PHC'} · ${p.piiStored ? 'PII encrypted' : 'queued locally'}`,
-        source: 'registry',
+        ref: prev.ref || `${p.facility || 'PHC'} · ${p.referenceSeed ? 'reference panel' : p.piiStored ? 'PII encrypted' : 'queued locally'}`,
+        source: p.referenceSeed ? 'facility' : 'registry',
       });
     }
     return Array.from(map.values());
-  }, [state.specimens, S.patients]);
+  }, [S.patients]);
   const patientMatches = useMemo(() => {
     const q = patientQuery.trim().toLowerCase();
-    if (!q) return knownPatients.slice(0, 8);
+    if (!q) return knownPatients.slice(0, 20);
     const qDigits = q.replace(/\D/g, '');
     return knownPatients.filter(p => {
       const nm = String((canSeeFullName ? p.name : p.maskedName) || '').toLowerCase();
       return p.code.toLowerCase().includes(q)
+        || String(p.sourceToken || '').toLowerCase().includes(q)
+        || String(p.preferredLanguage || '').toLowerCase().includes(q)
+        || String(p.noticePreference || '').toLowerCase().includes(q)
         || nm.includes(q)
         || String(p.village || '').toLowerCase().includes(q)
         || (qDigits.length > 0 && last4(p.phone).includes(qDigits.slice(-4)))
         || String(p.ref || '').toLowerCase().includes(q);
-    }).slice(0, 8);
+    }).slice(0, 20);
   }, [knownPatients, patientQuery, canSeeFullName]);
   const selectedPatient = knownPatients.find(p => p.code === cForm.patCode);
+  const selectedRule = D.lookupTestRule(cForm.testType);
+  const selectedWindow = D.tempWindowFor(cForm.testType);
+  const selectedMinVolume = D.minVolumeFor(cForm.testType, selectedPatient?.age);
+  const selectedPatientAge = Number(selectedPatient?.age);
+  const isMinorPatient = Number.isFinite(selectedPatientAge) && selectedPatientAge < 18;
+  const collectedSpecimen = collectedResult ? (state.specimens.find(s => s.id === collectedResult.id) || collectedResult) : null;
+  const tempGuideLabel = selectedWindow.maxC <= 0
+    ? `${selectedWindow.minC}–${selectedWindow.maxC}°C Frozen`
+    : selectedWindow.doNotRefrigerate
+      ? `${selectedWindow.minC}–${selectedWindow.maxC}°C ${selectedWindow.maxC >= 30 ? 'Dry Ambient' : 'Ambient'} — DO NOT Refrigerate`
+      : selectedWindow.minC === 2 && selectedWindow.maxC === 8
+        ? '2–8°C Cold Box'
+        : `${selectedWindow.minC}–${selectedWindow.maxC}°C Controlled Transport`;
+  const packTempValue = Number(cForm.packTemp);
+  const prepVolumeOk = Number.isFinite(selectedMinVolume) && Number(cForm.volumeMl) >= selectedMinVolume;
+  const prepTempOk = Number.isFinite(packTempValue) && packTempValue >= selectedWindow.minC && packTempValue <= selectedWindow.maxC && !(selectedWindow.maxC >= 0 && selectedWindow.doNotRefrigerate && packTempValue <= 8);
+  const prepSealsOk = cForm.sealIntact && cForm.coldPackOk;
+  const facilityOptions = useMemo(() => Array.from(new Set([
+    ...D.PHCS,
+    S.auth?.user?.facility_id,
+    ...D.REFERENCE_FACILITIES.map(f => f.facility_name),
+  ].filter(Boolean))), [S.auth?.user?.facility_id]);
+  const labOptions = useMemo(() => Array.from(new Set([
+    ...D.LABS,
+    ...D.REFERENCE_FACILITIES.filter(f => /lab/i.test(f.facility_type)).map(f => f.facility_name),
+    S.auth?.user?.facility_id,
+  ].filter(Boolean))), [S.auth?.user?.facility_id]);
+  const commonTestNames = [
+    ...D.TEST_TYPES,
+    'Blood Culture and Sensitivity',
+    'HIV-1 Early Infant Diagnosis (DBS)',
+    'Prothrombin Time and INR',
+  ];
+  const otherReferenceTests = D.REFERENCE_TESTS.filter(t => !commonTestNames.includes(t.test_name));
+  useEffect(() => {
+    const f = S.auth?.user?.facility_id;
+    if (f) setCForm(x => ({ ...x, phc: f }));
+  }, [S.auth?.user?.facility_id]);
+  const npAgeFromDob = npForm.dob ? Math.floor((Date.now() - new Date(npForm.dob).getTime()) / (365.25 * 24 * 3600 * 1000)) : NaN;
+  const npAgeValue = npForm.age ? Number(npForm.age) : npAgeFromDob;
+  const npIsMinor = Number.isFinite(npAgeValue) && npAgeValue < 18;
   const pendingRecollection = useMemo(() => {
     if (!selectedPatient) return null;
     const ordered = new Set(state.ledger.filter(e => e.type === 'RECOLLECTION_ORDERED').map(e => e.specimenId));
@@ -158,6 +249,9 @@ export default function Dashboard({ goHome }) {
     if (e?.stopPropagation) e.stopPropagation();
     const name = npForm.name.trim().replace(/\s+/g, ' ');
     const abha = npForm.abhaId.replace(/\D/g, '');
+    const ageFromDob = npForm.dob ? Math.floor((Date.now() - new Date(npForm.dob).getTime()) / (365.25 * 24 * 3600 * 1000)) : NaN;
+    const patientAge = npForm.age ? Number(npForm.age) : ageFromDob;
+    const minor = Number.isFinite(patientAge) && patientAge < 18;
     if (!name) { S.setMsg({ kind:'err', text:'Enter the patient full name.' }); return; }
     if (name.length > 100) { S.setMsg({ kind:'err', text:'Patient name must be 100 characters or fewer.' }); return; }
     if (!npForm.age && !npForm.dob) { S.setMsg({ kind:'err', text:'Enter age (years) or date of birth.' }); return; }
@@ -168,11 +262,15 @@ export default function Dashboard({ goHome }) {
     if (!npForm.phone.trim()) { S.setMsg({ kind:'err', text:'Enter the mobile number (family / ASHA phones are allowed to repeat).' }); return; }
     if (!npForm.village.trim()) { S.setMsg({ kind:'err', text:'Enter village / ward.' }); return; }
     if (abha && abha.length !== 14) { S.setMsg({ kind:'err', text:'ABHA ID must be 14 digits when provided (optional).' }); return; }
+    if (minor && !npForm.guardianName.trim()) { S.setMsg({ kind:'err', text:'Enter the parent / guardian name for a minor patient.' }); return; }
     if (!npForm.consent) { S.setMsg({ kind:'err', text:'Record patient consent before creating the PAT token.' }); return; }
     const rec = await S.createPatient({
       name, age:npForm.age, dob:npForm.dob, sex:npForm.sex, phone:npForm.phone,
       familyOrAshaPhone: npForm.useFamilyPhone ? npForm.familyPhone : '',
-      village:npForm.village, bloodGroup:npForm.bloodGroup || 'Unknown', abhaId:abha, consent:npForm.consent,
+      village:npForm.village, bloodGroup:npForm.bloodGroup || 'Unknown', abhaId:abha,
+      preferredLanguage: npForm.preferredLanguage, noticePreference: npForm.noticePreference,
+      guardianName: minor ? npForm.guardianName.trim() : '',
+      consent:npForm.consent,
     });
     if (!rec) return;
     choosePatient(rec);
@@ -198,105 +296,149 @@ export default function Dashboard({ goHome }) {
   const openPatientFlow = () => { setPvOut(null); setTab('verify'); };
   const pvRecollection = pvOut?.found && !pvOut.authorised && pvOut.specimen?.id
     ? state.specimens.find(s => s.recollectionOf === pvOut.specimen.id) : null;
-  const showOversightTab = ['supervisor','auditor'].includes(state.role) || showOps;
-  const tabs = [
-    ['specimens','Specimens & custody'],
-    ...(showOversightTab ? [['oversight','Oversight: exceptions & SLA']] : []),
-    ['ledger','Hash ledger'],
-    ['verify','Patient verification'],
-  ];
+  const canCollect = ['collector','supervisor','auditor'].includes(state.role);
+  const canLab = ['collector','labtech','pathologist','supervisor','auditor'].includes(state.role);
+  let tabs;
+  if (demoMode) {
+    tabs = [
+      ...(effectiveRole === 'PHC_STAFF' ? [['collect','Collect Sample']] : []),
+      ['specimens','Specimens'],
+      ...(isOversightRole || showOps ? [['oversight','Exceptions & Approvals']] : []),
+      ['ledger','Hash Ledger'],
+      ['verify','Patient Verification'],
+    ];
+  } else if (effectiveRole === 'PHC_STAFF') {
+    tabs = [['collect','Collect Sample'], ['specimens','Specimens'], ['verify','Patient Verification']];
+    if (showOps) tabs.push(['ledger','Hash Ledger'], ['oversight','Advanced / Ops']);
+  } else if (effectiveRole === 'COURIER') {
+    tabs = [['specimens','Specimens']];
+    if (showOps) tabs.push(['ledger','Hash Ledger'], ['oversight','Advanced / Ops']);
+  } else if (['LAB_TECH','PATHOLOGIST'].includes(effectiveRole)) {
+    tabs = [['specimens','Specimens'], ['verify','Patient Verification']];
+    if (showOps) tabs.push(['ledger','Hash Ledger'], ['oversight','Advanced / Ops']);
+  } else {
+    tabs = [['oversight','Exceptions & Approvals'], ['specimens','Specimens'], ['verify','Patient Verification']];
+    if (showOps) tabs.push(['ledger','Hash Ledger']);
+  }
+  const defaultTab = effectiveRole === 'PHC_STAFF' ? 'collect' : isOversightRole ? 'oversight' : 'specimens';
 
   const act = (fn) => { try { fn(); } catch { /* message already shown */ } };
 
-  const stats = [
-    ['Specimens', state.specimens.length],
-    ['With courier', state.specimens.filter(s => s.status==='WITH_COURIER').length],
-    ['Authorised', state.specimens.filter(s => s.status==='AUTHORISED').length],
-    ['QC rejected', state.specimens.filter(s => s.status==='REJECTED').length],
-    ['Cold-chain flags', state.specimens.filter(s => s.excursion).length],
-    ['Pending sync', pending],
-  ];
+  const totalSpecimens = state.specimens.length;
+  const withCourier = state.specimens.filter(s => s.status === 'WITH_COURIER').length;
+  const rejected = state.specimens.filter(s => s.status === 'REJECTED').length;
+  const excursions = state.specimens.filter(s => s.excursion).length;
+  const stats = effectiveRole === 'COURIER'
+    ? [['In transit', withCourier], ['Pending sync', pending], ['Delivered', state.specimens.filter(s => s.receivedAt).length], ['Delay reports', state.specimens.reduce((n, s) => n + (s.delays?.length || 0), 0)]]
+    : ['LAB_TECH', 'PATHOLOGIST'].includes(effectiveRole)
+      ? [['Received', state.specimens.filter(s => s.receivedAt).length], ['Awaiting QC', state.specimens.filter(s => s.status === 'RECEIVED').length], ['Awaiting authorisation', state.specimens.filter(s => s.status === 'RESULT_LOCKED').length], ['Authorised', state.specimens.filter(s => s.status === 'AUTHORISED').length]]
+      : [['Specimens', totalSpecimens], ['Pending sync', pending], ['QC rejected', rejected], ['Cold-chain flags', excursions]];
+  const pageTitle = tabs.find(([k]) => k === tab)?.[1] || 'Workspace';
+  const toggleOps = () => {
+    const next = !showOps;
+    setShowOps(next);
+    if (next) setTab('oversight');
+    else if ((tab === 'oversight' && !isOversightRole) || (tab === 'ledger' && !demoMode)) setTab(defaultTab);
+  };
 
   return (
-    <div>
-      <header className="site-header"><div className="inner">
-        <button className="brand" style={{background:'none',border:'none',padding:0}} onClick={goHome}><Logo/> sample_setu</button>
-        <span className="pill" style={{textTransform:'none',letterSpacing:0}}>Rural India · PHC → External Lab → Patient</span>
-        <button className="btn btn-outline btn-sm" style={{marginLeft:'auto'}} onClick={goHome}>← Back to site</button>
-      </div></header>
-
-      <main className="dash">
-        <div className="dash-top">
-          <div className="signed-in-bar" data-testid="signed-in-bar">
-            <div className="signed-in-who">
-              <span className="small muted">Signed in</span>
-              <strong>{authUser?.email || D.ROLES[state.role].actor}</strong>
-              <span className="small muted">{roleLabel} · {facility}</span>
-            </div>
-            <span className="device-badge" data-testid="device-bound-badge">🔒 Device Bound · <span className="hash-mono">{S.auth?.deviceId || 'local-demo'}</span></span>
-            {S.auth?.offline && <span className="status COLLECTED">Offline demo session</span>}
+    <div className="app-shell" data-testid="app-shell">
+      <aside className={`app-sidebar${sidebarOpen ? ' open' : ''}`} data-testid="app-sidebar">
+        <div className="app-sidebar-brand">
+          <button className="app-brand" type="button" onClick={goHome}><Logo size={26}/> sample_setu</button>
+          <div className="facility-pill">
+            <strong>{facility}</strong>
+            <span className="hash-mono">{authUser?.facility_code || 'No facility code'}</span>
+          </div>
+        </div>
+        <nav className="app-nav" aria-label="Workspace navigation">
+          {tabs.map(([k, l]) => (
+            <button key={k} type="button" className={`tab app-nav-item${tab === k ? ' active' : ''}`}
+              onClick={() => { setTab(k); setSidebarOpen(false); }}>{l}</button>
+          ))}
+        </nav>
+        <div className="app-sidebar-bottom" data-testid="signed-in-bar">
+          <div className="app-user">
+            <strong data-testid="signed-in-name">{authUser?.name || authUser?.phone || authUser?.email || D.ROLES[state.role].actor}</strong>
+            <span>{roleLabel}</span>
+            <span className="small muted">{facility}</span>
+          </div>
+          <span className="device-badge" data-testid="device-bound-badge">🔒 Device Bound · <span className="hash-mono">{S.auth?.deviceId || 'local'}</span></span>
+          {S.auth?.offline && <span className="status COLLECTED">Offline cached session</span>}
+          <div className="app-sidebar-actions">
+            <button className="btn btn-outline btn-sm" data-testid="profile-btn" onClick={() => setShowProfile(true)}>👤 Profile</button>
             <button className="btn btn-outline btn-sm" data-testid="sign-out-btn" onClick={() => S.signOut()}>Sign Out</button>
           </div>
-          <div style={{marginLeft:'auto',display:'flex',gap:10,flexWrap:'wrap'}}>
-            <button className="online-toggle" onClick={() => S.setOnline(!state.online)} title="Simulate losing/gaining connectivity">
-              <span className={`online-dot${state.online?'':' off'}`}/>{state.online ? 'Online' : 'Offline'} — tap to toggle
-            </button>
-            <button className="btn btn-teal btn-sm" disabled={!state.online} onClick={() => act(() => S.sync())}>
-              Sync now{pending ? ` (${pending} pending)` : ''}
-            </button>
-            <button className="btn btn-outline btn-sm" onClick={() => { S.resetDemo(); setSelectedId('BC-00408'); setChainReport(null); }}>Reset demo data</button>
-          </div>
         </div>
+      </aside>
+      {sidebarOpen && <button className="app-sidebar-backdrop" type="button" aria-label="Close navigation" onClick={() => setSidebarOpen(false)} />}
 
-        {!state.online && <div className="banner offline"><IconWifiOff size={19}/> You are OFFLINE. Nothing is broken: collect, hand off, test and authorise all keep working. Events are queued as <strong>pending</strong> and will sync in order when you go online. Try it — toggle Online, then Sync.</div>}
-        {!chain.ok && <div className="banner broken">⚠ LEDGER INTEGRITY FAILURE at seq {chain.atSeq}: {chain.reason}. This is the tamper-evidence working as designed — find it in the Ledger tab.</div>}
-        {chain.ok && state.ledger.length > 0 && <div className="banner ok">✓ Hash chain verified: {chain.count} events, every link intact (head <span className="hash-mono">{shortHash(state.ledger[state.ledger.length-1].hash,12)}</span>)</div>}
-        {S.msg && <div className={`msg ${S.msg.kind}`}>{S.msg.text}</div>}
-
-        <JudgeGuide S={S} setTab={setTab} selectSpecimen={(id) => { setSelectedId(id); }} />
-
-        <div className="dash-flows" data-testid="primary-flows">
-          <div className={`flow-card${tab==='collect' ? ' active' : ''}`}>
-            <span className="flow-num">1</span>
-            <div className="flow-copy">
-              <strong>PHC Collect &amp; Dispatch</strong>
-              <span className="small muted">Register specimen · pre-seal volume &amp; cold-pack check · <span className="hash-mono">BC-xxxx</span> barcode + offline QR/TOTP</span>
-              <div className="flow-actions"><button className="btn btn-teal btn-sm" data-testid="flow-phc" onClick={openPhcFlow}>Start collection →</button></div>
-            </div>
+      <div className="app-main">
+        <header className="app-topbar">
+          <button className="app-menu-btn" type="button" aria-label="Open navigation" onClick={() => setSidebarOpen(v => !v)}>☰</button>
+          <div className="app-page-title">
+            <h1>{pageTitle}</h1>
+            <span>{roleLabel} · {facility}</span>
           </div>
-          <div className={`flow-card${tab==='specimens' && ['labtech','pathologist'].includes(state.role) ? ' active' : ''}`}>
-            <span className="flow-num">2</span>
-            <div className="flow-copy">
-              <strong>Lab Receive, QC &amp; Authorise</strong>
-              <span className="small muted">Offline handoff verify · 2–8°C arrival check · Accept vs Reject hard-lock · Pathologist 2FA · Recollection</span>
-              <div className="flow-actions">
-                <button className="btn btn-teal btn-sm" data-testid="flow-lab" onClick={openLabFlow}>Open lab workflow →</button>
-                <button className="btn btn-outline btn-sm" data-testid="flow-pathologist" onClick={openPathologistFlow}>Pathologist 2FA →</button>
+          <div className="app-top-actions">
+            {demoMode ? (
+              <button className="online-toggle" onClick={() => S.setOnline(!state.online)} title="Simulate losing/gaining connectivity">
+                <span className={`online-dot${state.online?'':' off'}`}/>{state.online ? 'Online' : 'Offline'} — tap to toggle
+              </button>
+            ) : (
+              <span className={`online-pill${state.online ? '' : ' off'}`} data-testid="connectivity-pill">
+                <span className={`online-dot${state.online?'':' off'}`}/>{state.online ? 'Online' : 'Offline — Queued'}
+              </span>
+            )}
+            <button className="btn btn-teal btn-sm" disabled={!state.online} onClick={() => act(() => S.sync())}>
+              Sync now{pending ? ` (${pending})` : ''}
+            </button>
+            {demoMode && <button className="btn btn-outline btn-sm" onClick={() => { S.resetDemo(); setSelectedId('BC-00408'); setChainReport(null); }}>Reset demo data</button>}
+            <button className={`btn btn-outline btn-sm${showOps ? ' active' : ''}`} data-testid="ops-toggle" aria-expanded={showOps} onClick={toggleOps}>
+              ⚙ Advanced / Ops {showOps ? '▲' : '▼'}
+            </button>
+          </div>
+        </header>
+
+        <main className="dash app-workspace">
+          {!state.online && <div className="banner offline"><IconWifiOff size={19}/> {demoMode ? 'You are OFFLINE. Work continues locally; toggle Online then Sync to replay queued changes.' : 'Offline — changes are saved on this device and queued for sync.'}</div>}
+          {!chain.ok && <div className="banner broken">⚠ LEDGER INTEGRITY FAILURE at seq {chain.atSeq}: {chain.reason}. Contact the District Admin — the audit trail has been altered.</div>}
+          {demoMode && chain.ok && state.ledger.length > 0 && <div className="banner ok">✓ Hash chain verified: {chain.count} events, every link intact (head <span className="hash-mono">{shortHash(state.ledger[state.ledger.length-1].hash,12)}</span>)</div>}
+          {S.msg && <div className={`msg ${S.msg.kind}`}>{S.msg.text}</div>}
+
+          {demoMode && <JudgeGuide S={S} setTab={setTab} selectSpecimen={(id) => { setSelectedId(id); }} />}
+
+          {demoMode && <div className="dash-flows" data-testid="primary-flows">
+            {canCollect && <div className={`flow-card${tab==='collect' ? ' active' : ''}`}>
+              <span className="flow-num">1</span>
+              <div className="flow-copy">
+                <strong>PHC Collect &amp; Dispatch</strong>
+                <span className="small muted">Register specimen · pre-seal volume &amp; cold-pack check · <span className="hash-mono">BC-xxxx</span> barcode + offline QR/TOTP</span>
+                <div className="flow-actions"><button className="btn btn-teal btn-sm" data-testid="flow-phc" onClick={openPhcFlow}>Start collection →</button></div>
+              </div>
+            </div>}
+            {canLab && <div className={`flow-card${tab==='specimens' && ['labtech','pathologist'].includes(state.role) ? ' active' : ''}`}>
+              <span className="flow-num">2</span>
+              <div className="flow-copy">
+                <strong>Lab Receive, QC &amp; Authorise</strong>
+                <span className="small muted">Offline handoff verify · 2–8°C arrival check · Accept vs Reject hard-lock · Pathologist 2FA · Recollection</span>
+                <div className="flow-actions">
+                  <button className="btn btn-teal btn-sm" data-testid="flow-lab" onClick={openLabFlow}>Open lab workflow →</button>
+                  <button className="btn btn-outline btn-sm" data-testid="flow-pathologist" onClick={openPathologistFlow}>Pathologist 2FA →</button>
+                </div>
+              </div>
+            </div>}
+            <div className={`flow-card${tab==='verify' ? ' active' : ''}`}>
+              <span className="flow-num">3</span>
+              <div className="flow-copy">
+                <strong>Track My Sample (Patient)</strong>
+                <span className="small muted">Public <span className="hash-mono">BC-xxxx</span> + <span className="hash-mono">PAT-xxxx</span> lookup — valid report or active recollection status, no login needed.</span>
+                <div className="flow-actions"><button className="btn btn-teal btn-sm" data-testid="flow-patient" onClick={openPatientFlow}>Track sample →</button></div>
               </div>
             </div>
-          </div>
-          <div className={`flow-card${tab==='verify' ? ' active' : ''}`}>
-            <span className="flow-num">3</span>
-            <div className="flow-copy">
-              <strong>Track My Sample (Patient)</strong>
-              <span className="small muted">Public <span className="hash-mono">BC-xxxx</span> + <span className="hash-mono">PAT-xxxx</span> lookup — valid report or active recollection status, no login needed.</span>
-              <div className="flow-actions"><button className="btn btn-teal btn-sm" data-testid="flow-patient" onClick={openPatientFlow}>Track sample →</button></div>
-            </div>
-          </div>
-        </div>
+          </div>}
 
-        <div className="stats">{stats.map(([l,n]) => <div className="stat" key={l}><div className="n">{n}</div><div className="l">{l}</div></div>)}</div>
-
-        <div className="tabs">
-          {tabs.map(([k,l]) => (
-            <button key={k} className={`tab${tab===k?' active':''}`} onClick={() => setTab(k)}>{l}</button>
-          ))}
-          <button className={`tab${showOps?' active':''}`} data-testid="ops-toggle" aria-expanded={showOps}
-            style={{marginLeft:'auto'}} title="Technical judge view: server alerts, notification outbox, SLA sweep"
-            onClick={() => { const next = !showOps; setShowOps(next); if (next) setTab('oversight'); else if (tab === 'oversight' && !['supervisor','auditor'].includes(state.role)) setTab('specimens'); }}>
-            ⚙ Advanced / Ops {showOps ? '▲' : '▼'}
-          </button>
-        </div>
+          <div className="stats app-stats">{stats.map(([l,n]) => <div className="stat" key={l}><div className="n">{n}</div><div className="l">{l}</div></div>)}</div>
 
         {tab === 'collect' && (
           <div className="grid2">
@@ -305,14 +447,9 @@ export default function Dashboard({ goHome }) {
               e.preventDefault();
               if (!cForm.patCode) { S.setMsg({ kind:'err', text:'Select an existing patient or register a new patient before registering the specimen.' }); return; }
               act(() => {
-                const out = S.collect({ ...cForm, recollectionOf: cForm.recollectionOf || undefined });
-                const pat = (S.patients || []).find(p => p.code === out.specimen.patCode);
-                setHandout({
-                  pid: out.specimen.patCode, barcode: out.specimen.id,
-                  name: pat?.name || '', testType: out.specimen.testType, phc: out.specimen.phc,
-                });
+                const out = S.collect({ ...cForm, patientAgeYears: selectedPatient?.age, recollectionOf: cForm.recollectionOf || undefined });
+                setCollectedResult(out.specimen);
                 setSelectedId(out.specimen.id);
-                setTab('specimens');
               });
             }}>
               <h3>Register a specimen (PHC Collector)</h3>
@@ -351,7 +488,7 @@ export default function Dashboard({ goHome }) {
                             else if (e.key === 'Enter' && comboOpen && patientMatches[comboIndex]) { e.preventDefault(); choosePatient(patientMatches[comboIndex]); }
                             else if (e.key === 'Escape') { setComboOpen(false); }
                           }}
-                          placeholder="Search by name, PAT code, village, or last 4 phone digits…" />
+                          placeholder="Search by name, PT token, PAT code, village, language, or last 4 phone digits…" />
                         <span className="combobox-caret" aria-hidden="true">▾</span>
                       </div>
                       <button type="button" className="btn btn-outline btn-sm" data-testid="new-patient-btn" onClick={() => { setPatientTab('new'); setComboOpen(false); }}>+ New Patient</button>
@@ -361,6 +498,7 @@ export default function Dashboard({ goHome }) {
                         {patientMatches.length ? patientMatches.map((p, idx) => {
                           const full = canSeeFullName ? (p.name || '') : '';
                           const shown = full || p.maskedName || 'Pseudonymised ledger record';
+                          const rich = patientRichMeta(p);
                           return (
                             <li key={p.code} id={`patient-option-${idx}`} role="option"
                               aria-selected={comboIndex === idx} className={`patient-option${cForm.patCode===p.code ? ' selected' : ''}${comboIndex===idx ? ' active' : ''}`}
@@ -368,7 +506,10 @@ export default function Dashboard({ goHome }) {
                               onMouseEnter={() => setComboIndex(idx)}>
                               <span className="patient-option-main">
                                 <span className="patient-option-name">{shown}</span>
-                                <span className="patient-option-meta">{p.source === 'registry' || p.age || p.sex || p.village ? patientMeta(p) : p.ref}</span>
+                                <span className="patient-option-meta">{patientMeta(p)}</span>
+                                {rich.length > 0 && (
+                                  <span className="patient-option-detail small muted" style={{display:'block'}}>{rich.join(' · ')}</span>
+                                )}
                               </span>
                               <span className="pid-badge">{p.code}</span>
                             </li>
@@ -382,8 +523,13 @@ export default function Dashboard({ goHome }) {
                             <div className="patient-selected-name">{canSeeFullName ? (selectedPatient.name || selectedPatient.maskedName || 'Pseudonymised ledger record') : (selectedPatient.maskedName || 'Pseudonymised ledger record')}</div>
                             <div className="patient-selected-meta">
                               <span className="pid-badge">{selectedPatient.code}</span>
-                              <span>{selectedPatient.source === 'registry' || selectedPatient.age || selectedPatient.sex || selectedPatient.village ? patientMeta(selectedPatient) : selectedPatient.ref}</span>
+                              <span>{patientMeta(selectedPatient)}</span>
                             </div>
+                            {patientRichMeta(selectedPatient, { includeReference: true }).length > 0 && (
+                              <div className="patient-selected-detail small muted" data-testid="patient-selected-details" style={{marginTop:4}}>
+                                {patientRichMeta(selectedPatient, { includeReference: true }).join(' · ')}
+                              </div>
+                            )}
                           </div>
                           <button type="button" className="btn btn-outline btn-sm" data-testid="change-patient-btn" onClick={changePatient}>Change</button>
                         </div>
@@ -432,7 +578,24 @@ export default function Dashboard({ goHome }) {
                       <label className="field"><span>ABHA ID <span className="small muted">(optional, 14 digits)</span></span>
                         <input data-testid="new-patient-abha" inputMode="numeric" maxLength={14} value={npForm.abhaId}
                           onChange={e => setNpForm({ ...npForm, abhaId:e.target.value.replace(/\D/g, '').slice(0, 14) })} placeholder="12345678901234" /></label>
+                      <label className="field"><span>Preferred Language <span className="small muted">(optional)</span></span>
+                        <select data-testid="new-patient-language" value={npForm.preferredLanguage} onChange={e => setNpForm({ ...npForm, preferredLanguage:e.target.value })}>
+                          <option value="">Not specified</option>
+                          <option>Hindi</option><option>Chhattisgarhi</option><option>Marathi</option><option>English</option><option>Other</option>
+                        </select></label>
+                      <label className="field"><span>Notice Preference <span className="small muted">(DPDP consent notice)</span></span>
+                        <select data-testid="new-patient-notice" value={npForm.noticePreference} onChange={e => setNpForm({ ...npForm, noticePreference:e.target.value })}>
+                          <option value="">Not specified</option>
+                          <option>Spoken</option>
+                          <option>Written Local Script</option>
+                          <option>Guardian</option>
+                        </select></label>
                     </div>
+                    {npIsMinor && (
+                      <label className="field"><span>Guardian / Parent Name <em className="req">*</em></span>
+                        <input data-testid="new-patient-guardian" value={npForm.guardianName}
+                          onChange={e => setNpForm({ ...npForm, guardianName:e.target.value })} placeholder="Parent / guardian full name" required /></label>
+                    )}
                     <label className="checkrow"><input data-testid="new-patient-family-phone-toggle" type="checkbox" checked={npForm.useFamilyPhone}
                       onChange={e => setNpForm({ ...npForm, useFamilyPhone:e.target.checked })} />
                       <span>This mobile is a <strong>Family / ASHA phone</strong> shared by more than one patient.</span></label>
@@ -450,7 +613,7 @@ export default function Dashboard({ goHome }) {
                     )}
                     <label className="checkrow"><input data-testid="new-patient-consent" type="checkbox" checked={npForm.consent}
                       onChange={e => setNpForm({ ...npForm, consent:e.target.checked })} />
-                      <span>Patient consent recorded for diagnostic use and DPDP-compliant encrypted storage.</span></label>
+                      <span>{npIsMinor ? 'Parent / Guardian consent recorded (minor patient under India DPDP Act).' : 'Patient consent recorded for diagnostic use and DPDP-compliant encrypted storage.'}</span></label>
                     <div style={{display:'flex',gap:10,flexWrap:'wrap'}}>
                       <button className="btn btn-teal" type="button" data-testid="create-patient-btn" onClick={submitNewPatient}>Create patient &amp; select</button>
                       <button className="btn btn-outline" type="button" onClick={() => { setPatientTab('existing'); setNpForm(emptyPatientForm()); }}>Cancel</button>
@@ -460,37 +623,104 @@ export default function Dashboard({ goHome }) {
               </div>
               <label className="field"><span>Test Type</span>
                 <select data-testid="test-type-select" value={cForm.testType} onChange={e=>setCForm({...cForm,testType:e.target.value})}>
-                  {D.TEST_TYPES.map(t=><option key={t} value={t}>{D.TEST_TYPE_LABELS?.[t] || t} — {t}</option>)}
+                  <optgroup label="Common Rural PHC">
+                    {commonTestNames.map(t => <option key={t} value={t}>{D.TEST_TYPE_LABELS?.[t] || t} — {t}</option>)}
+                  </optgroup>
+                  <optgroup label="All reference tests">
+                    {otherReferenceTests.map(t => <option key={t.test_id} value={t.test_name}>{t.test_name} — {t.discipline}</option>)}
+                  </optgroup>
                 </select></label>
               <label className="field"><span>Collecting facility</span>
-                <select value={cForm.phc} onChange={e=>setCForm({...cForm,phc:e.target.value})}>{D.PHCS.map(t=><option key={t}>{t}</option>)}</select></label>
-              <label className="field"><span>Collected volume (mL) — {cForm.testType} requires ≥ {D.MIN_VOLUME_ML[cForm.testType]} mL</span>
-                <input type="number" step="0.5" min="0" value={cForm.volumeMl} onChange={e=>setCForm({...cForm,volumeMl:e.target.value})} required/>
-                <span style={{display:'block',marginTop:4}}>Try 1 mL for a CBC: registration is hard-blocked before sealing — no wasted journey.</span></label>
+                <select value={cForm.phc} onChange={e=>setCForm({...cForm,phc:e.target.value})}>{facilityOptions.map(t=><option key={t}>{t}</option>)}</select>
+                {facilityRegistrationNote(cForm.phc) && <span className="facility-status-note" data-testid="facility-status-note">⚠ {facilityRegistrationNote(cForm.phc)}</span>}</label>
+              <label className="field"><span>Collected volume (mL) — minimum ≥ {selectedMinVolume ?? '—'} mL{isMinorPatient ? ' (paediatric / neonatal minimum)' : ''}</span>
+                <input type="number" step="0.1" min="0" value={cForm.volumeMl} onChange={e=>setCForm({...cForm,volumeMl:e.target.value})} required/>
+                {selectedRule?.recommended_volume_ml && <span className="small muted" style={{display:'block',marginTop:4}}>Recommended collection: {selectedRule.recommended_volume_ml} {selectedRule.volume_unit || 'mL'}.</span>}</label>
               <label className="field"><span>Assigned laboratory</span>
-                <select value={cForm.assignedLab} onChange={e=>setCForm({...cForm,assignedLab:e.target.value})}>{D.LABS.map(t=><option key={t}>{t}</option>)}</select></label>
-              <label className="field"><span>Packing temperature (°C) — must be 2–8</span>
+                <select value={cForm.assignedLab} onChange={e=>setCForm({...cForm,assignedLab:e.target.value})}>{labOptions.map(t=><option key={t}>{t}</option>)}</select>
+                {facilityRegistrationNote(cForm.assignedLab) && <span className="facility-status-note" data-testid="lab-status-note">⚠ {facilityRegistrationNote(cForm.assignedLab)}</span>}</label>
+              <label className="field"><span>Packing temperature (°C) — expected {selectedWindow.minC}–{selectedWindow.maxC}°C</span>
                 <input type="number" step="0.1" value={cForm.packTemp} onChange={e=>setCForm({...cForm,packTemp:e.target.value})} required/></label>
               <label className="checkrow"><input type="checkbox" checked={cForm.sealIntact} onChange={e=>setCForm({...cForm,sealIntact:e.target.checked})}/>
                 <span>Pre-seal check 1/2: tamper-evident seal intact and barcode label affixed to the tube (not the cap).</span></label>
               <label className="checkrow"><input type="checkbox" checked={cForm.coldPackOk} onChange={e=>setCForm({...cForm,coldPackOk:e.target.checked})}/>
-                <span>Pre-seal check 2/2: conditioned cold packs / cold box ready (2–8°C maintained in transit).</span></label>
+                <span>Pre-seal check 2/2: {selectedWindow.doNotRefrigerate
+                  ? `insulated ambient transport prepared at ${selectedWindow.minC}–${selectedWindow.maxC}°C — no ice packs or refrigeration.`
+                  : selectedWindow.maxC <= 0
+                    ? `frozen transport prepared at ${selectedWindow.minC}–${selectedWindow.maxC}°C.`
+                    : `conditioned cold packs / cold box ready (${selectedWindow.minC}–${selectedWindow.maxC}°C maintained in transit).`}</span></label>
               <button className="btn btn-teal" type="submit">Generate barcode &amp; register</button>
-              {state.role !== 'collector' && <p className="small" style={{marginTop:10}}>Note: you are acting as <strong>{D.ROLES[state.role].label}</strong> — registration will be refused. Switch to the PHC Nurse demo role from <strong>Demo Mode</strong> below.</p>}
+              {demoMode && state.role !== 'collector' && <p className="small" style={{marginTop:10}}>Note: you are acting as <strong>{D.ROLES[state.role].label}</strong> — registration will be refused. Switch to the PHC Nurse role from <strong>Demo Mode</strong> below.</p>}
             </form>
             </div>
-            <div className="panel">
-              <h3>What the courier will scan</h3>
-              <p className="small">Each registered specimen gets a label like this. The QR payload carries the specimen ID, patient code, test and current chain head — checkable at any desk, online or not.</p>
-              {spec ? <div className="label-card">
-                <div style={{display:'flex',justifyContent:'center',gap:18,alignItems:'center',flexWrap:'wrap'}}>
-                  <RealQR payload={qrFor(spec, state.ledger, S.auth?.secretHex)} size={86} label={`Handoff QR for ${spec.id}`}/>
-                  <div style={{textAlign:'left'}}><RealBarcode text={spec.id} height={40}/><div className="hash-mono" style={{fontWeight:800,marginTop:4}}>{spec.id} · {spec.patCode}</div></div>
+            {!collectedResult ? (
+              <div className="panel prep-panel" data-testid="preparation-guide">
+                <h3>Specimen Preparation Guide</h3>
+                <p className="small muted">Live instructions for the selected test and patient age.</p>
+                {selectedRule ? (
+                  <>
+                    <div className="prep-section">
+                      <h4>Tube &amp; additive</h4>
+                      <div className="prep-tube-line">
+                        <strong>{selectedRule.container || selectedRule.container_name || '—'}</strong>
+                        {selectedRule.cap_colour && <span className="cap-badge">{selectedRule.cap_colour}</span>}
+                      </div>
+                      {selectedRule.order_of_draw_position && <p className="small">Order of draw: {selectedRule.order_of_draw_position}</p>}
+                      {selectedRule.mix_invert && <p className="small">{selectedRule.mix_invert}</p>}
+                    </div>
+                    <div className="prep-grid">
+                      <div className="prep-metric"><span>Required volume</span><strong>{selectedMinVolume ?? '—'} mL</strong><small>{isMinorPatient ? 'Paediatric / neonatal minimum' : 'Adult minimum'}</small></div>
+                      <div className="prep-metric"><span>Transport</span><strong className={selectedWindow.doNotRefrigerate ? 'prep-temp-warning' : ''}>{tempGuideLabel}</strong>{selectedRule.recommended_volume_ml && <small>Recommended collect {selectedRule.recommended_volume_ml} {selectedRule.volume_unit || 'mL'}</small>}</div>
+                    </div>
+                    {(selectedRule.light_protection && !/^no$/i.test(selectedRule.light_protection)) || selectedRule.timing_requirement || selectedRule.documented_substitution ? (
+                      <div className="prep-notes">
+                        {selectedRule.light_protection && !/^no$/i.test(selectedRule.light_protection) && <p><strong>Light protection:</strong> {selectedRule.light_protection}</p>}
+                        {selectedRule.timing_requirement && <p><strong>Timing:</strong> {selectedRule.timing_requirement}</p>}
+                        {selectedRule.documented_substitution && <p><strong>Substitution:</strong> {selectedRule.documented_substitution}</p>}
+                      </div>
+                    ) : null}
+                    <div className="prep-checklist" data-testid="prep-readiness">
+                      <div className={selectedPatient ? 'done' : ''}><span>{selectedPatient ? '✓' : '○'}</span> Patient selected</div>
+                      <div className={prepVolumeOk ? 'done' : ''}><span>{prepVolumeOk ? '✓' : '○'}</span> Volume ≥ {selectedMinVolume ?? '—'} mL</div>
+                      <div className={prepTempOk ? 'done' : ''}><span>{prepTempOk ? '✓' : '○'}</span> Temperature within {selectedWindow.minC}–{selectedWindow.maxC}°C</div>
+                      <div className={prepSealsOk ? 'done' : ''}><span>{prepSealsOk ? '✓' : '○'}</span> Seal &amp; transport checks</div>
+                    </div>
+                  </>
+                ) : <p className="muted">Select a test to see its preparation rules.</p>}
+              </div>
+            ) : (
+              <div className="panel collected-panel" data-testid="collected-tube-card">
+                <h3>Registered — Tube Label &amp; Dispatch</h3>
+                <p className="small muted">Print the permanent tube label now. Generate the courier handoff only when the sample is ready to leave.</p>
+                <div className="label-card collected-label">
+                  <RealBarcode text={collectedSpecimen.id} height={48}/>
+                  <div className="hash-mono" style={{fontWeight:800,marginTop:6}}>{collectedSpecimen.id} · {collectedSpecimen.patCode}</div>
+                  <div className="small muted" style={{marginTop:4}}>{collectedSpecimen.testType} · {collectedSpecimen.phc} · {collectedSpecimen.volumeMl} mL</div>
                 </div>
-                <div className="small muted" style={{marginTop:8}}>Latest specimen: {spec.id} — {spec.testType} · {spec.phc}</div>
-              </div> : <p className="muted">No specimens yet.</p>}
-              <p className="small muted" style={{marginTop:12}}>Real codes, generated on-device: the 1D label is a true Code-128 encoding of the specimen ID (scan it with any barcode app), and the QR carries the signed dynamic handoff payload for the next stage (ID · stage · TOTP counter · chain-head prefix · HMAC signature). Both render offline — no external service involved. Payload text is shown in the specimen detail.</p>
-            </div>
+                <div className="collected-actions">
+                  <button className="btn btn-outline btn-sm" type="button" data-testid="print-collected-label" onClick={() => setPrintSpec(collectedSpecimen)}>🖨 Print Tube Label</button>
+                  <button className="btn btn-outline btn-sm" type="button" data-testid="open-handout-slip" onClick={() => {
+                    const pat = (S.patients || []).find(p => p.code === collectedSpecimen.patCode);
+                    setHandout({ pid: collectedSpecimen.patCode, barcode: collectedSpecimen.id, name: pat?.name || '', testType: collectedSpecimen.testType, phc: collectedSpecimen.phc });
+                  }}>Patient Handout Slip</button>
+                </div>
+                <button className="btn btn-teal" type="button" data-testid="generate-dispatch-otp" style={{marginTop:12}}
+                  onClick={() => act(() => S.issueOtp(collectedSpecimen.id))}>
+                  {S.otpSession?.specimenId === collectedSpecimen.id ? 'Refresh Courier QR & OTP' : 'Ready for Dispatch — Generate Courier QR & OTP'}
+                </button>
+                {S.otpSession?.specimenId === collectedSpecimen.id && (
+                  <div className="dispatch-handoff" data-testid="dispatch-handoff-card">
+                    <RealQR payload={qrFor(collectedSpecimen, state.ledger, S.auth?.secretHex)} size={110} label={`Dispatch QR for ${collectedSpecimen.id}`}/>
+                    <div>
+                      <span className="small muted">Offline handoff OTP</span>
+                      <div className="big-otp">{S.otpSession.otp}</div>
+                      <span className="small muted">Show this QR + 6-digit code to the courier. It expires quickly.</span>
+                    </div>
+                  </div>
+                )}
+                <button className="btn btn-outline btn-sm" type="button" style={{marginTop:12}} onClick={() => setCollectedResult(null)}>Register another sample</button>
+              </div>
+            )}
           </div>
         )}
 
@@ -542,7 +772,7 @@ export default function Dashboard({ goHome }) {
                 </tr>))}
               </tbody></table></div>
             <p className="small muted">Reconciliation rule: canonical order is hash-chain order (seq), never device timestamps or arrival time. Duplicate packets (same hash) are dropped by <em>Reconcile</em>. {D.clockSkewReport(state.ledger).length > 0 && <span>Clock-skew detected at seq {D.clockSkewReport(state.ledger).map(x=>x.seq).join(', ')} (device time went backwards vs chain order — flagged, not fatal).</span>}</p>
-            <p className="small muted">Tip for judges: tamper simulation edits the most recent RESULT_LOCKED payload without re-hashing. “Verify chain” then fails at exactly that sequence — then Reset demo data to restore.</p>
+            <p className="small muted">Tamper check: this edits the most recent RESULT_LOCKED payload without re-hashing. “Verify chain” then fails at exactly that sequence.{demoMode ? ' Reset demo data restores the seed chain.' : ''}</p>
           </div>
         )}
 
@@ -584,8 +814,10 @@ export default function Dashboard({ goHome }) {
         )}
         <PrintLabelModal spec={printSpec} onClose={() => setPrintSpec(null)} />
         <PatientHandoutSlip handout={handout} onClose={() => setHandout(null)} />
-        <DemoDrawer />
-      </main>
+        <ProfileModal S={S} open={showProfile} onClose={() => setShowProfile(false)} />
+        <DemoDrawer enabled={demoMode} />
+        </main>
+      </div>
     </div>
   );
 }
@@ -594,6 +826,8 @@ function Oversight({ S, act, selectSpecimen, showOps = false }) {
   const { state } = S;
   const m = D.metrics(state);
   const exceptions = D.exceptionList(state);
+  const isDistrictAdmin = S.auth?.user?.role === 'DISTRICT_ADMIN' || S.state.role === 'auditor';
+  const canProvision = isDistrictAdmin || S.auth?.user?.role === 'SUPERVISOR_MO' || S.state.role === 'supervisor';
   const [srvAlerts, setSrvAlerts] = useState(null);
   const [srvNotifs, setSrvNotifs] = useState(null);
   const [srvMsg, setSrvMsg] = useState('');
@@ -607,7 +841,7 @@ function Oversight({ S, act, selectSpecimen, showOps = false }) {
       setSrvMsg('');
     } catch {
       setSrvAlerts(null); setSrvNotifs(null);
-      setSrvMsg(S.auth?.token ? 'API server unreachable — showing local exception queue only (offline fallback).' : 'Sign in as Supervising Clinician / District Admin (demo buttons above) to load live server alerts; showing local queue only.');
+      setSrvMsg(S.auth?.token ? 'API server unreachable — showing the local exception queue only.' : 'Sign in as Supervising Clinician / District Admin with the API online to load server alerts; showing the local queue only.');
     }
   };
   useEffect(() => { if (showOps) loadSrv(); }, [S.auth?.token, showOps]);
@@ -634,7 +868,7 @@ function Oversight({ S, act, selectSpecimen, showOps = false }) {
         <div className="panel">
           <h3>Exception queue (Supervising Clinician)</h3>
           <p className="small">Excursions, QC rejections, quarantines, courier delays and dispatched-but-never-acknowledged specimens — one shared view instead of siloed registers. As <strong>Supervising Clinician / MO</strong>, open a specimen to order <strong>Recollection</strong> or <strong>Reassignment</strong>.</p>
-          {!exceptions.length && <p className="muted">No exceptions. (Seed note: BC-00409 is dispatched-but-unacknowledged and BC-00411 has an excursion — if the queue is empty, demo data was changed.)</p>}
+          {!exceptions.length && <p className="muted">No exceptions. The seed data includes BC-00409 (dispatched, not acknowledged) and BC-00411 (cold-chain excursion) for a realistic starting queue.</p>}
           {exceptions.map(s => (
             <button key={s.id} className="spec-item" onClick={() => selectSpecimen(s.id)}>
               <span className="row1"><strong className="hash-mono">{s.id}</strong><span className={`status ${s.status}`}>{s.status.replace(/_/g,' ')}</span></span>
@@ -655,6 +889,9 @@ function Oversight({ S, act, selectSpecimen, showOps = false }) {
           <p className="small muted" style={{marginTop:12}}>Clock-skew (device timestamps out of chain order): {m.clockSkew.length ? m.clockSkew.map(x => `seq ${x.seq}`).join(', ') : 'none'}. Reconciliation always uses hash-chain order.</p>
         </div>
       </div>
+      {isDistrictAdmin && <FacilityApprovalQueue S={S} />}
+      {canProvision && <StaffProvisioning S={S} />}
+      {isDistrictAdmin && <DeviceRevocation S={S} act={act} />}
       {showOps && (
         <div className="panel" style={{marginTop:20}} data-testid="server-alerts-feed">
           <div style={{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap'}}>
@@ -684,8 +921,271 @@ function Oversight({ S, act, selectSpecimen, showOps = false }) {
   );
 }
 
+function ProfileModal({ S, open, onClose }) {
+  const [copied, setCopied] = useState(false);
+  if (!open) return null;
+  const user = S.auth?.user || {};
+  const role = user.role || SERVER_ROLE[S.state.role] || 'PHC_STAFF';
+  const demoKey = Object.keys(SERVER_ROLE).find(k => SERVER_ROLE[k] === role);
+  const demoAcct = demoKey ? DEMO_LOGIN[demoKey] : null;
+  const fallback = demoAcct && (S.auth?.offline || (user.email && user.email === demoAcct.email)) ? demoAcct : null;
+  const staffName = user.name || D.ROLES[S.state.role]?.actor || user.email || 'Staff';
+  const facilityCode = user.facility_code || fallback?.facility_code || 'Not assigned';
+  const phone = user.phone || fallback?.phone || '—';
+  const facility = user.facility_id || fallback?.facility_id || D.ROLES[S.state.role]?.home || '—';
+  const district = user.district_id || '—';
+  const deviceId = S.auth?.deviceId || 'local';
+  const sessionMode = S.auth?.offline || !S.auth?.token ? 'Offline cached session' : 'Server-verified';
+  const actorToken = user.actor_token || '';
+  const hprId = user.hpr_id || '';
+  const languagesKnown = user.languages_known || '';
+  const deviceChannel = user.device_channel || '';
+  const allowedSignatureType = user.allowed_signature_type || '';
+  const copyCode = async () => {
+    if (!facilityCode || facilityCode === 'Not assigned') return;
+    try { await navigator.clipboard.writeText(facilityCode); setCopied(true); setTimeout(() => setCopied(false), 2000); }
+    catch { setCopied(false); }
+  };
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Staff and facility profile"
+      data-testid="profile-modal" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="modal-card profile-card">
+        <div className="profile-head">
+          <div>
+            <span className="pill">Staff &amp; Facility Profile</span>
+            <h3>{staffName}</h3>
+            <p className="small muted">{user.email || '—'} · {phone}</p>
+          </div>
+          <button className="btn btn-outline btn-sm" type="button" onClick={onClose} data-testid="profile-close">Close</button>
+        </div>
+        <div className="profile-grid">
+          <div className="profile-item"><span>Role &amp; Tier</span><strong data-testid="profile-role">{ROLE_LABELS[role] || role}{PROFILE_TIER[role] ? ` · ${PROFILE_TIER[role]}` : ''}</strong></div>
+          <div className="profile-item"><span>Facility</span><strong data-testid="profile-facility">{facility}</strong></div>
+          <div className="profile-item"><span>District / Block</span><strong>{district}</strong></div>
+          <div className="profile-item"><span>Session Mode</span><strong data-testid="profile-session">{sessionMode}</strong></div>
+          <div className="profile-item"><span>Bound Device ID</span><strong className="hash-mono" data-testid="profile-device">{deviceId}</strong></div>
+          {actorToken && <div className="profile-item"><span>Actor Token</span><strong className="hash-mono" data-testid="profile-actor-token">{actorToken}</strong></div>}
+          {hprId && <div className="profile-item"><span>HPR ID</span><strong data-testid="profile-hpr-id">{hprId}</strong></div>}
+          {languagesKnown && <div className="profile-item"><span>Languages Known</span><strong data-testid="profile-languages">{languagesKnown}</strong></div>}
+          {deviceChannel && <div className="profile-item"><span>Device Channel</span><strong data-testid="profile-device-channel">{deviceChannel}</strong></div>}
+          {allowedSignatureType && <div className="profile-item"><span>Allowed Signature Type</span><strong data-testid="profile-signature-type">{allowedSignatureType}</strong></div>}
+          <div className="profile-item profile-code">
+            <span>Facility Code</span>
+            <strong className="hash-mono" data-testid="profile-facility-code">{facilityCode}</strong>
+            <button className="btn btn-outline btn-sm" type="button" data-testid="profile-copy-code" onClick={copyCode} disabled={facilityCode === 'Not assigned'}>
+              {copied ? '✓ Copied' : 'Copy'}
+            </button>
+          </div>
+        </div>
+        <p className="small muted" style={{marginTop:12}}>Facility codes identify this PHC / lab on labels and reports. Share the code — never a patient's identity.</p>
+      </div>
+    </div>
+  );
+}
+
+function FacilityApprovalQueue({ S }) {
+  const [requests, setRequests] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState('');
+  const headers = S.auth?.token ? { Authorization: `Bearer ${S.auth.token}` } : {};
+  const load = async () => {
+    if (!S.auth?.token) { setRequests(null); setMsg('Sign in as District Admin with the API online to load facility requests.'); return; }
+    try {
+      const r = await fetch('/api/admin/facility-requests', { headers });
+      const b = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(b?.error || `HTTP ${r.status}`);
+      setRequests(b?.requests || []);
+      setMsg('');
+    } catch (e) {
+      setRequests(null);
+      setMsg(`Facility requests unavailable: ${e.message} — offline fallback; approvals need the API.`);
+    }
+  };
+  useEffect(() => { load(); }, [S.auth?.token]);
+  const review = async (requestId, action) => {
+    setBusy(`${requestId}:${action}`);
+    try {
+      const r = await fetch(`/api/admin/facility-requests/${encodeURIComponent(requestId)}/${action}`, { method: 'POST', headers });
+      const b = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(b?.error || `HTTP ${r.status}`);
+      setMsg(`Request ${requestId} ${action === 'approve' ? 'approved' : 'rejected'}.`);
+      await load();
+    } catch (e) {
+      setMsg(`${action === 'approve' ? 'Approval' : 'Rejection'} failed: ${e.message}`);
+    } finally { setBusy(''); }
+  };
+  const pending = (requests || []).filter(r => r.status === 'PENDING_APPROVAL');
+  return (
+    <div className="panel" style={{marginTop:20}} data-testid="facility-approvals">
+      <div style={{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap'}}>
+        <h3 style={{margin:0}}>Pending Facility Registrations</h3>
+        <span className="small muted">District Admin · PHC / LAB onboarding queue</span>
+        <button className="btn btn-outline btn-sm" style={{marginLeft:'auto'}} onClick={load} data-testid="facility-requests-refresh">Refresh</button>
+      </div>
+      {msg && <div className={`msg ${/failed|unavailable/i.test(msg) ? 'err' : 'info'}`} data-testid="facility-approvals-msg">{msg}</div>}
+      {requests === null ? (
+        <p className="small muted">No live queue loaded. Sign in as a District Admin against the API to review PHC/LAB registrations.</p>
+      ) : !pending.length ? (
+        <p className="small muted" data-testid="facility-requests-empty">No pending facility registrations.</p>
+      ) : (
+        <div className="facility-request-list">
+          {pending.map(r => (
+            <div key={r.request_id} className="facility-request" data-testid={`facility-request-${r.request_id}`}>
+              <div className="facility-request-main">
+                <div className="row1">
+                  <strong>{r.facility_name}</strong>
+                  <span className="status PENDING">{r.facility_type}</span>
+                </div>
+                <div className="small muted">{r.request_id} · {r.facility_code} · {r.district_block} · Head {r.head_name} · {r.phone}</div>
+                {facilityRegistrationNote(r.facility_name) && <span className="facility-status-note" data-testid={`facility-status-${r.request_id}`}>⚠ {facilityRegistrationNote(r.facility_name)}</span>}
+              </div>
+              <div className="facility-request-actions">
+                <button className="btn btn-teal btn-sm" disabled={busy === `${r.request_id}:approve`}
+                  onClick={() => review(r.request_id, 'approve')} data-testid={`approve-${r.request_id}`}>Approve</button>
+                <button className="btn btn-outline btn-sm" disabled={busy === `${r.request_id}:reject`}
+                  onClick={() => review(r.request_id, 'reject')} data-testid={`reject-${r.request_id}`}>Reject</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StaffProvisioning({ S }) {
+  const defaultFacility = S.auth?.user?.facility_id || D.REFERENCE_FACILITIES[0]?.facility_name || '';
+  const facilityOptions = useMemo(() => Array.from(new Set([
+    ...D.REFERENCE_FACILITIES.map(f => f.facility_name),
+    S.auth?.user?.facility_id,
+  ].filter(Boolean))), [S.auth?.user?.facility_id]);
+  const [form, setForm] = useState({ name: '', phone: '', role: 'COURIER', facility_id: defaultFacility, sms_only: true });
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true); setError(''); setResult(null);
+    try {
+      const r = await fetch('/api/admin/invites', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(S.auth?.token ? { Authorization: `Bearer ${S.auth.token}` } : {}) },
+        body: JSON.stringify({ ...form, sms_only: form.role === 'COURIER' && form.sms_only }),
+      });
+      const b = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(b?.error || `HTTP ${r.status}`);
+      setResult(b);
+    } catch (err) {
+      setError(err.message);
+    } finally { setBusy(false); }
+  };
+  const isCourier = form.role === 'COURIER';
+  return (
+    <div className="panel" style={{ marginTop: 20 }} data-testid="staff-provisioning">
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <h3 style={{ margin: 0 }}>Staff &amp; Courier Provisioning</h3>
+        <span className="small muted">District Admin / Supervisor · single-use invites or SMS-only couriers</span>
+      </div>
+      <p className="small">Phone-first field provisioning. An <strong>SMS-only courier</strong> is registered with a mobile number alone — no password or device invite — and can immediately use <span className="hash-mono">HANDOFF</span> / <span className="hash-mono">DELAY</span> on a 2G feature phone.</p>
+      <form onSubmit={submit} className="inline-form" style={{ alignItems: 'flex-end', flexWrap: 'wrap' }}>
+        <label className="field"><span>Name</span><input data-testid="provision-name" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="e.g. Suresh Kumar" required /></label>
+        <label className="field"><span>Mobile number</span><input data-testid="provision-phone" inputMode="tel" value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })} placeholder="+91…" required /></label>
+        <label className="field"><span>Role</span>
+          <select data-testid="provision-role" value={form.role} onChange={e => setForm({ ...form, role: e.target.value, sms_only: e.target.value === 'COURIER' })}>
+            <option value="COURIER">Courier</option>
+            <option value="PHC_STAFF">PHC Staff</option>
+            <option value="LAB_TECH">Lab Technician</option>
+          </select></label>
+        <label className="field"><span>Facility</span>
+          <select data-testid="provision-facility" value={form.facility_id} onChange={e => setForm({ ...form, facility_id: e.target.value })}>
+            {facilityOptions.map(f => <option key={f}>{f}</option>)}
+          </select></label>
+        {isCourier && (
+          <label className="checkrow" style={{ paddingBottom: 8 }}><input data-testid="provision-sms-only" type="checkbox" checked={form.sms_only} onChange={e => setForm({ ...form, sms_only: e.target.checked })} />
+            <span>SMS-only (feature phone, no password)</span></label>
+        )}
+        <button className="btn btn-teal" type="submit" data-testid="provision-submit" disabled={busy}>{busy ? 'Provisioning…' : isCourier && form.sms_only ? 'Register SMS courier' : 'Create staff invite'}</button>
+      </form>
+      {error && <div className="msg err" data-testid="provision-error">{error}</div>}
+      {result && (
+        <div className="msg ok" data-testid="provision-result">
+          {result.sms_only || (isCourier && form.sms_only)
+            ? <>✓ SMS-only courier <strong>{result.user?.name || form.name}</strong> registered on <strong>{result.user?.phone || form.phone}</strong>. They can text HANDOFF/DELAY now.</>
+            : <>✓ Invite created for <strong>{result.name}</strong> ({result.role}). Code: <strong className="hash-mono" data-testid="provision-code">{result.code}</strong> — single-use, expires in 48h.</>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DeviceRevocation({ S, act }) {
+  const [deviceId, setDeviceId] = useState('');
+  const [courierName, setCourierName] = useState('');
+  const [newCourier, setNewCourier] = useState('');
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState('');
+  const headers = S.auth?.token ? { Authorization: `Bearer ${S.auth.token}` } : {};
+  const held = (S.state?.specimens || []).filter(s => s.status === 'WITH_COURIER'
+    && (!courierName.trim() || String(s.courier || '').toLowerCase().includes(courierName.trim().toLowerCase())));
+  const revoke = async (e) => {
+    e.preventDefault();
+    setBusy('revoke'); setMsg('');
+    try {
+      const r = await fetch('/api/devices/revoke', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ device_id: deviceId.trim() }),
+      });
+      const b = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(b?.error || `HTTP ${r.status}`);
+      setMsg(b.revoked ? `Device ${deviceId.trim()} revoked (${b.revoked} active key). Reassign any in-transit specimens below.` : `No active device key matched ${deviceId.trim()} — check the ID.`);
+    } catch (err) { setMsg(`Revocation failed: ${err.message}`); }
+    finally { setBusy(''); }
+  };
+  const reassign = (id) => {
+    if (!newCourier.trim()) { setMsg('Enter the replacement courier name first.'); return; }
+    try {
+      act(() => S.reassign(id, { toCourier: newCourier.trim() }));
+      setMsg(`${id} reassigned to ${newCourier.trim()}. The custody chain records the change.`);
+    } catch (err) { setMsg(`Reassignment failed: ${err.message}`); }
+  };
+  return (
+    <div className="panel" style={{ marginTop: 20 }} data-testid="device-revocation">
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <h3 style={{ margin: 0 }}>Revoke Lost Device &amp; Reassign</h3>
+        <span className="small muted">District Admin · device-key revocation + live specimen reassignment</span>
+      </div>
+      <p className="small">Revoking a lost/compromised device blocks further syncs from that key. In-transit specimens stay tracked — hand each one to a replacement courier so the custody chain continues.</p>
+      <form className="inline-form" onSubmit={revoke} style={{ alignItems: 'flex-end', flexWrap: 'wrap' }}>
+        <label className="field"><span>Device ID</span><input data-testid="revoke-device-id" value={deviceId} onChange={e => setDeviceId(e.target.value)} placeholder="dev-…" required /></label>
+        <button className="btn btn-red" type="submit" data-testid="revoke-device-btn" disabled={busy === 'revoke'}>{busy === 'revoke' ? 'Revoking…' : 'Revoke device'}</button>
+      </form>
+      {msg && <div className={`msg ${/failed|no active/i.test(msg) ? 'err' : 'info'}`} data-testid="revoke-msg">{msg}</div>}
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 12, alignItems: 'flex-end' }}>
+        <label className="field" style={{ margin: 0 }}><span>Filter by current courier (optional)</span><input value={courierName} onChange={e => setCourierName(e.target.value)} placeholder="e.g. Ravi" /></label>
+        <label className="field" style={{ margin: 0 }}><span>Replacement courier name</span><input data-testid="reassign-courier" value={newCourier} onChange={e => setNewCourier(e.target.value)} placeholder="e.g. Suresh (rider 2)" /></label>
+      </div>
+      {!held.length ? <p className="small muted" style={{ marginTop: 10 }}>No in-transit specimens match this filter.</p> : (
+        <div className="facility-request-list" style={{ marginTop: 10 }}>
+          {held.map(s => (
+            <div key={s.id} className="facility-request">
+              <div className="facility-request-main">
+                <div className="row1"><strong className="hash-mono">{s.id}</strong><span className="status WITH_COURIER">WITH COURIER</span></div>
+                <div className="small muted">{s.testType} · currently {s.courier || 'unassigned'} · → {s.assignedLab}</div>
+              </div>
+              <div className="facility-request-actions">
+                <button className="btn btn-outline btn-sm" data-testid={`reassign-${s.id}`} onClick={() => reassign(s.id)}>Reassign</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTempInput, resultInput, setResultInput, allEvents, onPrint, onSelectSpecimen }) {
-  const [qcReason, setQcReason] = useState(D.QC_REJECT_REASONS[0]);
+  const [qcReason, setQcReason] = useState(D.REJECTION_REASONS[0]?.code || D.QC_REJECT_REASONS[0]);
+  const [bmwBagRef, setBmwBagRef] = useState('');
   const [delayReason, setDelayReason] = useState(D.DELAY_REASONS[0]);
   const [landmark, setLandmark] = useState('');
   const [preSealVol, setPreSealVol] = useState('');
@@ -698,7 +1198,26 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
   const events = allEvents.filter(e => e.specimenId === spec.id);
   const arrivalTemp = Number(tempInput);
   const arrivalEntered = String(tempInput).trim() !== '' && Number.isFinite(arrivalTemp);
-  const arrivalPass = arrivalEntered && D.inTempRange(arrivalTemp);
+  const window = D.tempWindowFor(spec.testType);
+  const frozenWindow = window.maxC < 0;
+  const tempWithinWindow = t => Number.isFinite(t) && t >= window.minC && t <= window.maxC && !(!frozenWindow && window.doNotRefrigerate && t <= 8);
+  const arrivalPass = arrivalEntered && tempWithinWindow(arrivalTemp);
+  const windowLabel = frozenWindow
+    ? `${window.minC}–${window.maxC}°C frozen`
+    : window.doNotRefrigerate
+      ? `${window.minC}–${window.maxC}°C ambient — do not refrigerate`
+      : `${window.minC}–${window.maxC}°C`;
+  const latestTempReading = spec.tempReadings?.length ? spec.tempReadings[spec.tempReadings.length - 1].temp : null;
+  const observedTemp = arrivalEntered ? arrivalTemp : latestTempReading;
+  const elapsedHours = spec.collectedAt ? Math.max(0, (Date.now() - new Date(spec.collectedAt).getTime()) / 3.6e6) : 0;
+  const handling = Number.isFinite(observedTemp)
+    ? D.assessSpecimenHandling(spec, observedTemp, elapsedHours)
+    : { ok: true, flags: [] };
+  const scaleMin = Math.min(0, window.minC - 2);
+  const scaleMax = Math.max(14, window.maxC + 2);
+  const tempPct = t => Math.min(100, Math.max(0, ((t - scaleMin) / (scaleMax - scaleMin)) * 100));
+  const safeLeft = tempPct(window.minC), safeWidth = Math.max(0, tempPct(window.maxC) - safeLeft);
+  const selectedRejection = D.lookupRejectionReason(qcReason) || D.REJECTION_REASONS[0];
   const issues = [];
   if (spec.excursion) issues.push('Cold-chain excursion on record — authorisation is permanently blocked; the Supervising Clinician can order recollection.');
   if (!spec.preSealConfirmed) issues.push('Recollected specimen: PHC pre-seal volume/cold-pack check not yet confirmed — handoff is blocked until it is.');
@@ -741,21 +1260,35 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
 
       {issues.map((t,i) => <div key={i} className="msg err" style={{marginTop:12}}>{t}</div>)}
 
-      <h4 style={{margin:'18px 0 4px'}}><IconThermo size={18}/> Temperature readings on record (2–8°C required)</h4>
+      <h4 style={{margin:'18px 0 4px'}}><IconThermo size={18}/> Temperature readings on record ({windowLabel} required)</h4>
       <div className="range-wrap">
-        <div className={`range-track${spec.excursion ? ' excursion' : ''}`} role="img"
-          aria-label={`Cold-chain readings ${spec.tempReadings.map(r => r.temp + '°C').join(', ')}; safe band 2 to 8 degrees`}>
+        <div className={`range-track dynamic${spec.excursion ? ' excursion' : ''}`} role="img"
+          aria-label={`Cold-chain readings ${spec.tempReadings.map(r => r.temp + '°C').join(', ')}; safe band ${window.minC} to ${window.maxC} degrees`}>
+          <span className="range-safe-band" style={{ left: `${safeLeft}%`, width: `${safeWidth}%` }} />
           {spec.tempReadings.map((r,i) => {
-            const pct = Math.min(100, Math.max(0, (r.temp / 14) * 100));
-            const bad = !D.inTempRange(r.temp);
+            const pct = tempPct(r.temp);
+            const bad = !tempWithinWindow(r.temp);
             const isNow = i === spec.tempReadings.length - 1;
             return <span key={i} className={`range-marker${bad ? ' bad' : ''}${isNow ? ' now' : ''}`}
               style={{ left: `${pct}%` }} title={`${r.temp}°C — ${r.note}${bad ? ' (EXCURSION)' : ''}${isNow ? ' · latest' : ''}`} />;
           })}
         </div>
-        <div className="range-labels"><span>0°C</span><span className="safe">2°C safe</span><span className="safe">8°C safe</span><span>14°C</span></div>
+        <div className="range-labels"><span>{scaleMin}°C</span><span className="safe">{window.minC}°C safe</span><span className="safe">{window.maxC}°C safe</span><span>{scaleMax}°C</span></div>
       </div>
-      <div className="small muted">{spec.tempReadings.length ? `Latest: ${spec.tempReadings[spec.tempReadings.length-1].temp}°C · ` : ''}{spec.tempReadings.map(r => `${r.temp}°C`).join(' · ')} — {spec.tempReadings.length} reading(s){spec.excursion ? ' · ⚠ excursion state: crimson marker' : ' · all within 2–8°C safe band'}</div>
+      <div className="small muted">{spec.tempReadings.length ? `Latest: ${spec.tempReadings[spec.tempReadings.length-1].temp}°C · ` : ''}{spec.tempReadings.map(r => `${r.temp}°C`).join(' · ')} — {spec.tempReadings.length} reading(s){spec.excursion ? ' · ⚠ excursion state: crimson marker' : ` · all within ${windowLabel} safe band`}</div>
+
+      {!handling.ok && (
+        <div className="action-box handling-flag-card" data-testid="handling-flag-card">
+          <h4>⚠ System Handling Flag — human decision required</h4>
+          <p className="small" style={{marginTop:0}}><strong>S4 consequence:</strong> a compromised specimen can yield a misleading result. The system only flags it — a <strong>Lab Technician</strong> or <strong>Pathologist</strong> must make the accept / reject decision (MDR 2017 SaMD boundary: no automated rejection).</p>
+          {handling.flags.map((f, i) => (
+            <p key={`${f.code}-${i}`} className="small" style={{margin:'4px 0'}}>
+              <strong>{f.code}</strong> · {f.message}<br/>
+              <span className="muted">Required lab action: {f.labAction}</span>
+            </p>
+          ))}
+        </div>
+      )}
 
       {/* ---- contextual actions ---- */}
       {!spec.preSealConfirmed && spec.status==='COLLECTED' && (
@@ -774,7 +1307,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
       {otpSession && spec.pendingOtpHash && (
         <div className="action-box" style={{borderColor:'#7c4a03',background:'#fdf8ec'}}><h4>Your one-time OTP — read this to the receiver</h4>
           <span className="big-otp">{otpSession.otp}</span>
-          <p className="small">Stage {spec.handoffStage===1?'PHC → Courier':'Courier → Lab'}. Switch role to the receiver, keep this tab open, and enter it there. (Demo shortcut: the code is shown on this device; in the field it travels by voice. Reloading before handoff loses the displayed code — re-issue.)</p></div>
+          <p className="small">Stage {spec.handoffStage===1?'PHC → Courier':'Courier → Lab'}. Switch role to the receiver, keep this tab open, and enter it there. (Local device: the code is shown here; in the field it travels by voice. Reloading before handoff loses the displayed code — re-issue.)</p></div>
       )}
       {spec.pendingOtpHash && spec.handoffStage>0 && (
         <div className="action-box"><h4>Accept handoff (stage {spec.handoffStage}: {spec.handoffStage===1?'PHC → Courier':'Courier → Lab'})</h4>
@@ -790,7 +1323,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
       )}
       {spec.status==='WITH_COURIER' && (
         <div className="action-box"><h4>Record transit temperature reading (Courier)</h4>
-          <p>One manual reading while the cold box is in transit. A reading outside 2–8°C flags the specimen permanently.</p>
+          <p>One manual reading while the cold box is in transit. This test expects <strong>{windowLabel}</strong>; a reading outside that window flags the specimen permanently.{window.doNotRefrigerate && !frozenWindow ? ' Do not place it on ice.' : ''}</p>
           <form className="inline-form" onSubmit={e=>{e.preventDefault(); act(()=>S.recordTemp(spec.id, tempInput));}}>
             <label className="field"><span>Transit temperature °C</span><input type="number" step="0.1" value={tempInput} onChange={e=>setTempInput(e.target.value)} required/></label>
             <button className="btn btn-outline" type="submit">Record transit reading</button>
@@ -798,11 +1331,11 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
       )}
       {spec.status==='RECEIVED' && (
         <div className="action-box" data-testid="arrival-temp-check"><h4><IconThermo size={17}/> Arrival Temperature Check (Lab Technician)</h4>
-          <p>Manual check on receipt — no live sensor stream. Enter the measured °C: <strong>2–8°C</strong> passes; <strong>below 2°C or above 8°C</strong> is a cold-chain excursion and permanently flags the specimen.</p>
+          <p>Manual check on receipt — no live sensor stream. This test expects <strong>{windowLabel}</strong>; a reading outside that window is a handling excursion and permanently flags the specimen.{window.doNotRefrigerate && !frozenWindow ? ' Refrigeration itself is an excursion for this test — do not place it on ice.' : ''}</p>
           <form className="inline-form" onSubmit={e=>{e.preventDefault(); act(()=>S.recordTemp(spec.id, tempInput));}}>
             <label className="field"><span>Arrival temperature (°C)</span><input type="number" step="0.1" value={tempInput} onChange={e=>setTempInput(e.target.value)} aria-describedby="arrival-verdict" required/></label>
             <span id="arrival-verdict" data-testid="arrival-temp-verdict" className={`status ${!arrivalEntered ? '' : arrivalPass ? 'AUTHORISED' : 'REJECTED'}`} style={{padding:'10px 14px'}}>
-              {!arrivalEntered ? 'Enter a temperature' : arrivalPass ? `✓ Pass — ${arrivalTemp}°C within 2–8°C` : `✗ Cold-Chain Excursion / Fail — ${arrivalTemp}°C outside 2–8°C`}
+              {!arrivalEntered ? 'Enter a temperature' : arrivalPass ? `✓ Pass — ${arrivalTemp}°C within ${windowLabel}` : `✗ Handling Excursion / Fail — ${arrivalTemp}°C outside ${windowLabel}`}
             </span>
             <button className="btn btn-teal" type="submit">Record arrival temperature</button>
           </form></div>
@@ -823,21 +1356,37 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
           <p>Check volume ({spec.volumeMl ?? '?'}mL collected), seal {spec.sealIntact ? 'intact' : 'BROKEN'}, temperature history{spec.excursion ? ' — ⚠ excursion on record' : ''}. Rejecting is terminal for this barcode: no testing, no authorisation, no report — recollection will be ordered by the MO.</p>
           <div style={{display:'flex',gap:10,flexWrap:'wrap',alignItems:'flex-end'}}>
             <button className="btn btn-teal" onClick={() => act(() => S.qcAccept(spec.id))}>QC accept → testing</button>
-            <label className="field" style={{margin:0,flex:1,minWidth:200}}><span>Rejection reason</span>
-              <select value={qcReason} onChange={e=>setQcReason(e.target.value)}>{D.QC_REJECT_REASONS.map(r=><option key={r}>{r}</option>)}</select></label>
-            <button className="btn btn-red" onClick={() => act(() => S.qcReject(spec.id, qcReason))}>QC reject specimen</button>
-          </div></div>
+            <label className="field" style={{margin:0,flex:1,minWidth:200}}><span>Structured rejection reason</span>
+              <select data-testid="rj-reason-select" value={qcReason} onChange={e=>setQcReason(e.target.value)}>
+                {D.REJECTION_REASONS.map(r=><option key={r.code} value={r.code}>{r.code}: {r.reason}</option>)}
+              </select></label>
+            <label className="field" style={{margin:0,flex:1,minWidth:170}}><span>Bio-Medical Waste bag / disposal ref <span className="small muted">(optional)</span></span>
+              <input data-testid="bmw-bag-ref" value={bmwBagRef} onChange={e=>setBmwBagRef(e.target.value)} placeholder="BMW-BAG-2026-0042" /></label>
+            <button className="btn btn-red" onClick={() => act(() => S.qcReject(spec.id, qcReason, bmwBagRef))}>QC reject specimen</button>
+          </div>
+          {selectedRejection && (
+            <div className="rj-guidance" data-testid="rj-guidance">
+              <strong>{selectedRejection.code}: {selectedRejection.reason}</strong>
+              <span><b>Typical cause:</b> {selectedRejection.typical_cause}</span>
+              <span><b>Required follow-up:</b> {selectedRejection.required_follow_up}</span>
+              <span><b>Decision maker:</b> {selectedRejection.required_decision_maker}</span>
+            </div>
+          )}
+        </div>
       )}
       {spec.status==='REJECTED' && (
         <div className="qc-lock-card" data-testid="qc-lock-card">
           <div className="qc-lock-head">
-            <strong>✗ REJECTED at QC — {spec.qc?.reason}</strong>
+            <strong>✗ REJECTED at QC — {spec.qc?.code ? `${spec.qc.code}: ` : ''}{spec.qc?.reason}</strong>
             <span className="locked-pill">🔒 Authorise Report: LOCKED</span>
           </div>
           <div className="small" style={{color:'#7F1D1D'}}>
             Lab Technician: {spec.qc?.by} · {fmt(spec.qc?.at)} · This barcode is terminal — structurally not “completed / tested / authorised”, ever.
             The Supervising Clinician orders recollection (new linked tube) below; patient verification on this barcode refuses any report.
           </div>
+          {spec.qc?.bmwBagRef && <div className="small" data-testid="qc-bmw-ref" style={{marginTop:8,color:'#7F1D1D'}}>
+            Bio-Medical Waste disposal: <strong className="hash-mono">{spec.qc.bmwBagRef}</strong> — CR-07 safe disposal logged in the QC event payload.
+          </div>}
         </div>)}
       {spec.status==='QC_ACCEPTED' && (
         <div className="action-box"><h4>Enter &amp; lock result (Lab Technician)</h4>

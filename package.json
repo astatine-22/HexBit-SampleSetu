@@ -4,13 +4,15 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1",
+    "dev": "node scripts/dev.mjs",
+    "dev:client": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test": "node --test --test-concurrency=1 test/",
     "server": "node server/index.js",
     "db:schema": "psql postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu -f server/schema.sql",
     "db:migrate": "node server/migrate.js",
+    "catalog:import": "node scripts/import-reference-data.mjs",
     "backup": "bash ops/pg-backup.sh"
   },
   "dependencies": {

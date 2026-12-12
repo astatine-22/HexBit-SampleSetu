@@ -3,9 +3,7 @@
 // desktop+mobile layout, decodes the rendered QR with jsQR, and drives the
 // dashboard: role switch → TOTP handoff ×2 → QC reject → hard-lock checks.
 import { chromium } from 'playwright-core';
-import jsQR from 'jsqr';
 import { spawn } from 'node:child_process';
-import { verifyQrPayload } from '../src/lib/codes.js';
 import { validatePidCheck } from '../src/lib/domain.js';
 
 const EXE = '/home/astatine/.cache/ms-playwright/chromium-1254/chrome-linux64/chrome';
@@ -44,7 +42,7 @@ try {
       if (m.type() !== 'error') return;
       // Expected probes: demo sign-in / patient-lookup call /api/*; with the API down the
       // Vite proxy returns 500 (browser logs it) and the app cleanly falls back offline.
-      if (/\/api\/(auth\/login|auth\/step-up|auth\/invite|auth\/activate|admin\/invites|health|patient-lookup|patients|sync\/events|alerts|notifications|worker\/sweep)/.test(m.location()?.url || '')) return; // expected offline-fallback probes
+      if (/\/api\/(auth\/(login|me|step-up|invite|activate)|admin\/(invites|facility-requests)|system\/status|facilities\/register|health|patient-lookup|patients|sync\/events|alerts|notifications|worker\/sweep)/.test(m.location()?.url || '')) return; // expected offline-fallback probes
       errors.push(`console: ${m.text()} @ ${m.location()?.url || ''}`);
     });
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
@@ -59,59 +57,109 @@ try {
   const d = await newPage({ width: 1440, height: 900 }, 'desktop');
   check('desktop: title', /sample_setu/.test(await d.page.title()), await d.page.title());
   const h1 = await d.page.locator('h1').innerText();
-  check('desktop: hero H1 matches prototype', h1.includes('Every Specimen Verified') && h1.includes('Zero Ghost Reports'), h1.replace(/\n/g, ' '));
-  check('desktop: hero QR present', await d.page.locator('.real-qr').count() >= 1);
-  check('desktop: Launch Dashboard CTA', await d.page.getByRole('button', { name: 'Launch Dashboard' }).count() === 1);
-  check('desktop: 4 feature cards', await d.page.locator('.fcard').count() === 4);
+  check('desktop: portal H1', h1.includes('Diagnostic Sample Custody') && h1.includes('Lab Reporting Portal'), h1.replace(/\n/g, ' '));
+  check('desktop: real Track Your Sample card on /', await d.page.locator('[data-testid="portal-track-form"]').count() === 1 && await d.page.locator('[data-testid="portal-track-barcode"]').count() === 1 && await d.page.locator('[data-testid="portal-track-code"]').count() === 1);
+  check('desktop: portal header links + register action', await d.page.getByRole('link', { name: 'Track Sample' }).count() >= 1 && await d.page.getByRole('link', { name: 'Test Directory' }).count() >= 1 && await d.page.getByTestId('portal-register').count() === 1);
+  check('desktop: old presentation sections removed', await d.page.locator('.lp-step,.lp-bento-card,.lp-marquee').count() === 0);
+  check('desktop: catalog info strip shows tests + facilities', (await d.page.locator('.portal-info-strip').innerText()).includes('100') && (await d.page.locator('.portal-info-strip').innerText()).includes('8'));
+  await d.page.locator('[data-testid="portal-track-submit"]').click();
+  await d.page.locator('[data-testid="portal-track-result"]').waitFor({ timeout: 10000 });
+  check('desktop: Track Your Sample returns live result', /Authorised report found|No authorised report|No specimen/.test(await d.page.locator('[data-testid="portal-track-result"]').innerText()));
   const ov = await overflow(d.page);
   check('desktop: no horizontal overflow', ov.sw <= ov.iw + 1, `scrollWidth=${ov.sw} innerWidth=${ov.iw}`);
+  check('landing: Demo Mode hidden by default', await d.page.locator('[data-testid="demo-drawer"]').count() === 0);
   await d.page.screenshot({ path: '/tmp/opencode/ts-desktop-landing.png' });
-
-  // Decode the rendered hero QR pixels with jsQR (real scannability proof)
-  const pixels = await d.page.evaluate(async () => {
-    const svg = document.querySelector('.real-qr');
-    const clone = svg.cloneNode(true);
-    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-    clone.setAttribute('width', '330'); clone.setAttribute('height', '330');
-    const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(clone)], { type: 'image/svg+xml' }));
-    const img = new Image();
-    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
-    const c = document.createElement('canvas'); c.width = c.height = 330;
-    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 330, 330); g.drawImage(img, 0, 0, 330, 330);
-    const data = g.getImageData(0, 0, 330, 330);
-    return { data: Array.from(data.data), width: 330, height: 330, payloadAttr: svg.dataset.payload };
-  });
-  const decoded = jsQR(new Uint8ClampedArray(pixels.data), pixels.width, pixels.height);
-  check('desktop: hero QR decodes with jsQR', !!decoded, decoded?.data?.slice(0, 80));
-  if (decoded) {
-    check('desktop: decoded == rendered payload attr', decoded.data === pixels.payloadAttr);
-    const parsed = JSON.parse(decoded.data);
-    check('desktop: decoded payload is BC-00412 stage 1', parsed.id === 'BC-00412' && parsed.st === 1, decoded.data);
-    check('desktop: QR signature verifies', verifyQrPayload(decoded.data).ok === true);
-  }
 
   /* ---------- UNIFIED AUTH ENTRY + DASHBOARD FLOW (desktop) ---------- */
   const page = d.page;
-  await page.getByRole('button', { name: 'Launch Dashboard' }).click();
+  await page.getByTestId('portal-staff-signin').click();
   await page.locator('[data-testid="auth-screen"]').waitFor({ timeout: 10000 });
-  check('auth: unified staff login entry screen visible', await page.locator('[data-testid="auth-staff-panel"]').isVisible());
+  check('auth: centered portal card without marketing hero', await page.locator('.auth-hero').count() === 0 && await page.locator('.auth-main-centered').count() === 1);
+  check('auth: unauthenticated boot renders AuthScreen (never auto-logged-in)', await page.locator('[data-testid="auth-screen"]').isVisible() && await page.locator('[data-testid="signed-in-bar"]').count() === 0);
+  check('auth: 3 clear doors visible', await page.locator('[data-testid="auth-mode-staff"]').count() === 1 && await page.locator('[data-testid="auth-mode-register"]').count() === 1 && await page.locator('[data-testid="auth-mode-patient"]').count() === 1);
+  check('auth: Door 1 staff login panel visible by default', await page.locator('[data-testid="auth-staff-panel"]').isVisible());
   check('auth: phone-or-email identifier + password fields', await page.locator('[data-testid="auth-identifier"]').count() === 1 && await page.locator('[data-testid="auth-password"]').count() === 1);
   check('auth: offline-status pill present', await page.locator('[data-testid="auth-offline-pill"]').count() === 1);
+  check('auth: Demo Mode hidden by default', await page.locator('[data-testid="demo-drawer"]').count() === 0);
+
+  await page.locator('[data-testid="auth-mode-register"]').click();
+  const registerText = await page.locator('[data-testid="auth-register-panel"]').innerText();
+  check('auth: Door 2 exposes PHC + LAB registration cards', registerText.includes('Register as Health Centre (PHC)') && registerText.includes('Register as Diagnostic Lab') && await page.locator('[data-testid="register-card-phc"]').count() === 1 && await page.locator('[data-testid="register-card-lab"]').count() === 1);
+  check('auth: Door 2 keeps invite activation one click away', await page.locator('[data-testid="auth-mode-invite"]').count() === 1);
+  await page.locator('[data-testid="register-card-phc"]').click();
+  check('auth: PHC card opens the concise onboarding form', await page.locator('[data-testid="reg-facility-name"]').count() === 1 && await page.locator('[data-testid="reg-password"]').count() === 1);
+  check('auth: facility code is NOT shown before submission', await page.locator('[data-testid="facility-code-preview"]').count() === 0 && await page.locator('[data-testid="facility-code-result"]').count() === 0);
+  check('auth: Govt NIN / HFR ID field removed', await page.locator('[data-testid="existing-govt-id-toggle"]').count() === 0 && await page.locator('[data-testid="reg-facility-code"]').count() === 0);
+  // Offline-safe UI proof of the pending-approval confirmation (API is down here).
+  await page.route('**/api/facilities/register', route => route.fulfill({
+    status: 202, contentType: 'application/json',
+    body: JSON.stringify({ status: 'PENDING_APPROVAL', request_id: 'REQ-TEST', facility_type: 'PHC', facility_name: 'Kusumpur PHC', facility_code: 'R-BST-4K9M' }),
+  }));
+  await page.locator('[data-testid="reg-facility-name"]').fill('Kusumpur PHC');
+  await page.locator('[data-testid="reg-district-block"]').fill('Bastar / Dharampur');
+  await page.locator('[data-testid="reg-head-name"]').fill('Sunita Devi');
+  await page.locator('[data-testid="reg-phone"]').fill('+91 98111 11111');
+  await page.locator('[data-testid="reg-password"]').fill('Facility@123');
+  await page.locator('[data-testid="register-submit"]').click();
+  await page.locator('[data-testid="register-pending"]').waitFor({ timeout: 5000 });
+  check('auth: pending facility registration shows REQ confirmation', (await page.locator('[data-testid="register-pending"]').innerText()).includes('Registration submitted (REQ-TEST) — awaiting District Admin approval'));
+  const assignedCode = (await page.locator('[data-testid="assigned-facility-code"]').innerText()).trim();
+  check('auth: assigned facility code shown after submission', /^[RL]-[A-Z0-9]{3}-[0-9A-HJKMNP-TV-Z]{4}$/.test(assignedCode), assignedCode);
+  check('auth: assigned facility code has one-click Copy', await page.locator('[data-testid="copy-facility-code"]').count() === 1);
+  await page.unroute('**/api/facilities/register');
+  await page.getByRole('button', { name: 'Register another facility' }).click();
   await page.locator('[data-testid="auth-mode-invite"]').click();
   check('auth: invite activation mode asks for an 8-char code', await page.locator('[data-testid="auth-invite-code"]').isVisible());
   await page.locator('[data-testid="auth-mode-patient"]').click();
   check('auth: patient track-sample mode has 2 public fields', await page.locator('[data-testid="auth-patient-barcode"]').count() === 1 && await page.locator('[data-testid="auth-patient-code"]').count() === 1);
   await page.locator('[data-testid="auth-mode-staff"]').click();
 
-  // Production auth is the default; the six demo accounts live in a collapsed bottom drawer.
+  // Production default: real PHC sign-in, clean role-scoped workspace.
+  await page.locator('[data-testid="auth-identifier"]').fill('asha.verma@dharampur.sample-setu');
+  await page.locator('[data-testid="auth-password"]').fill('Demo@1234');
+  await page.locator('[data-testid="auth-login-btn"]').click();
+  await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
+  check('production: signed-in header shows real name', (await page.locator('[data-testid="signed-in-name"]').innerText()).includes('Asha Verma'));
+  check('production: no Demo Mode / Judge Guide / Reset demo controls', await page.locator('[data-testid="demo-drawer"]').count() === 0 && await page.locator('[data-testid="judge-guide"]').count() === 0 && (await page.getByRole('button', { name: 'Reset demo data' }).count()) === 0);
+  check('production: no hash-chain debug banner', !(await page.locator('body').innerText()).includes('Hash chain verified'));
+  check('production: PHC does not see cross-role lab flow or Hash Ledger tab', await page.locator('[data-testid="flow-lab"]').count() === 0 && await page.locator('.tab', { hasText: 'Hash Ledger' }).count() === 0);
+  check('production: app shell sidebar + slim topbar', await page.locator('[data-testid="app-sidebar"]').count() === 1 && await page.locator('.app-topbar').count() === 1);
+  check('production: PHC role-scoped tabs show Collect + Specimens + Verification', await page.locator('.tab', { hasText: 'Collect Sample' }).count() === 1 && await page.locator('.tab', { hasText: 'Specimens' }).count() === 1 && await page.locator('.tab', { hasText: 'Patient Verification' }).count() === 1);
+  check('production: facility pill carries name + code', (await page.locator('.facility-pill').innerText()).includes('Dharampur CHC') && /R-/.test(await page.locator('.facility-pill').innerText()));
+  check('production: passive connectivity pill shown', /Online|Offline/.test(await page.locator('[data-testid="connectivity-pill"]').innerText()));
+  await page.locator('[data-testid="sign-out-btn"]').click();
+  await page.locator('[data-testid="auth-screen"]').waitFor({ timeout: 10000 });
+
+  // Opt in for judge/demo role switching; normal browsing has no Demo Mode bar.
+  await page.goto(`${BASE}/?demo=1`, { waitUntil: 'networkidle' });
+  await page.getByTestId('portal-staff-signin').click();
+  await page.locator('[data-testid="auth-screen"]').waitFor({ timeout: 10000 });
+  check('auth: ?demo=1 reveals the Demo Mode drawer', await page.locator('[data-testid="demo-drawer"]').count() === 1);
   check('auth: demo drawer collapsed by default', await page.locator('[data-testid="demo-login-courier"]').count() === 0);
   await page.locator('[data-testid="demo-drawer-toggle"]').click();
   check('auth: demo drawer reveals all 6 one-click roles', await page.locator('.role-btn').count() === 6);
   await page.locator('[data-testid="demo-login-collector"]').click();
   await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
-  check('dashboard: signed in as PHC nurse', (await page.locator('body').innerText()).includes('asha.verma'));
+  check('dashboard: signed in as PHC nurse', (await page.locator('body').innerText()).includes('Asha Verma'));
   check('dashboard: Device Bound badge shown', (await page.locator('[data-testid="device-bound-badge"]').innerText()).includes('Device Bound'));
+  await page.locator('[data-testid="profile-btn"]').click();
+  await page.locator('[data-testid="profile-modal"]').waitFor({ timeout: 5000 });
+  const profileCode = (await page.locator('[data-testid="profile-facility-code"]').innerText()).trim();
+  check('profile: modal shows facility code', /^[RL]-/.test(profileCode), profileCode);
+  check('profile: modal shows facility + role + device', (await page.locator('[data-testid="profile-facility"]').innerText()).includes('Dharampur CHC') && (await page.locator('[data-testid="profile-role"]').innerText()).toLowerCase().includes('phc') && (await page.locator('[data-testid="profile-device"]').innerText()).trim().length > 0);
+  check('profile: session mode is labelled', /Server-verified|Offline cached session/.test(await page.locator('[data-testid="profile-session"]').innerText()));
+  check('profile: copy facility code button present', await page.locator('[data-testid="profile-copy-code"]').count() === 1);
+  await page.locator('[data-testid="profile-close"]').click();
+
+  // Strict hydration: a signed-in role survives a real reload and opens the
+  // role-scoped workspace (not the auth gate, not a default user).
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.getByTestId('portal-staff-signin').click();
+  await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
+  check('auth: signed-in role persists across page reload', (await page.locator('body').innerText()).includes('Asha Verma'));
+  check('auth: hydration opens PHC collect workspace', await page.locator('[data-testid="patient-search"]').count() === 1);
   check('dashboard: 3 primary patient-centric flows visible', await page.locator('.flow-card').count() === 3);
+  check('dashboard: app shell sidebar + topbar visible', await page.locator('[data-testid="app-sidebar"]').count() === 1 && await page.locator('.app-topbar').count() === 1);
   check('collect: searchable patient combobox present', await page.locator('[data-testid="patient-search"]').count() === 1);
   check('collect: inline 2-tab patient selector visible', await page.locator('[data-testid="patient-tab-existing"]').count() === 1 && await page.locator('[data-testid="patient-tab-new"]').count() === 1);
   check('collect: existing-patient tab is default', await page.locator('[data-testid="patient-tab-existing"]').getAttribute('aria-selected') === 'true');
@@ -168,12 +216,28 @@ try {
   await page.locator('[role="option"]').filter({ hasText: confirmedPid }).first().click();
   check('combobox: option selection returns a compact confirmation card', await page.locator('[data-testid="patient-selected"]').isVisible());
 
-  // Register the tube and verify the patient handout slip (PID + barcode).
+  // Pre-submit guide: no stale QR/label, and do-not-refrigerate rules are visible.
+  check('collect: no pre-generated QR or stale BC-00411 preview', await page.locator('[data-testid="preparation-guide"] .real-qr').count() === 0 && !(await page.locator('body').innerText()).includes('What the courier will scan') && !(await page.locator('body').innerText()).includes('BC-00411'));
+  await page.locator('[data-testid="test-type-select"]').selectOption('Blood Culture and Sensitivity');
+  await page.waitForTimeout(100);
+  check('collect: Blood Culture shows DO NOT Refrigerate warning', (await page.locator('[data-testid="preparation-guide"]').innerText()).includes('DO NOT Refrigerate'));
+  await page.locator('[data-testid="test-type-select"]').selectOption('Complete Blood Count');
+
+  // Register the tube: stay on Collect and show the new label, then dispatch on demand.
   const checkboxes = page.locator('form.panel .checkrow input[type="checkbox"]');
   await checkboxes.nth(0).check();
   await checkboxes.nth(1).check();
   await page.getByRole('button', { name: /Generate barcode & register/ }).click();
-  await page.locator('[data-testid="handout-slip"]').waitFor({ timeout: 10000 });
+  await page.locator('[data-testid="collected-tube-card"]').waitFor({ timeout: 10000 });
+  const collectedBarcode = await page.locator('[data-testid="collected-tube-card"] .real-barcode').getAttribute('data-text');
+  check('collect: registration shows new BC barcode + PID', /^BC-\d{5}$/.test(collectedBarcode) && (await page.locator('[data-testid="collected-tube-card"]').innerText()).includes(confirmedPid), collectedBarcode);
+  check('collect: no dispatch QR before explicit generation', await page.locator('[data-testid="collected-tube-card"] .real-qr').count() === 0);
+  await page.locator('[data-testid="generate-dispatch-otp"]').click();
+  await page.locator('[data-testid="dispatch-handoff-card"]').waitFor({ timeout: 5000 });
+  const dispatchOtp = (await page.locator('[data-testid="dispatch-handoff-card"] .big-otp').innerText()).replace(/\s/g, '');
+  check('collect: on-demand Courier QR + 6-digit OTP generated', /^\d{6}$/.test(dispatchOtp) && await page.locator('[data-testid="dispatch-handoff-card"] .real-qr').count() === 1, dispatchOtp);
+  await page.locator('[data-testid="open-handout-slip"]').click();
+  await page.locator('[data-testid="handout-slip"]').waitFor({ timeout: 5000 });
   const handoutPid = (await page.locator('[data-testid="handout-pid"]').innerText()).trim();
   const handoutBarcode = (await page.locator('[data-testid="handout-barcode"]').innerText()).trim();
   check('handout: slip shows the generated PID', handoutPid === confirmedPid, `${handoutPid} vs ${confirmedPid}`);
@@ -226,7 +290,7 @@ try {
   const otp1 = await issueOtp();
   check('flow: OTP1 issued (6 digits)', /^\d{6}$/.test(otp1), otp1);
   await clickRole('Courier');
-  check('flow: role switch → courier actor', (await page.locator('body').innerText()).includes('ravi.kumar'));
+  check('flow: role switch → courier actor', (await page.locator('body').innerText()).includes('Ravi Kumar'));
   await page.waitForFunction(() => document.body.innerText.includes('demo-device-courier'), null, { timeout: 8000 }).catch(() => {});
   check('stage8: demo sign-in shows account + device badge', (await page.locator('body').innerText()).includes('demo-device-courier'), 'offline fallback session expected when API is down');
   // Stage 4: paste-QR verification (payload from the rendered detail QR)
@@ -241,7 +305,7 @@ try {
   check('flow: PHC→Courier handoff verified', (await page.locator('.msg.ok').last().innerText()).includes('2-party handoff'));
   const otp2 = await issueOtp();
   await clickRole('Lab Technician');
-  check('flow: role switch → lab tech actor', (await page.locator('body').innerText()).includes('meena.joshi'));
+  check('flow: role switch → lab tech actor', (await page.locator('body').innerText()).includes('Meena Joshi'));
   await acceptOtp(otp2);
   await page.locator('.action-box', { hasText: 'Lab QC' }).waitFor({ timeout: 5000 });
   check('flow: lab receipt reaches QC gate', (await page.locator('body').innerText()).includes('QC accept'));
@@ -261,7 +325,7 @@ try {
   check('flow: no result-entry for rejected specimen', !body1.includes('Enter & lock result'));
   await page.screenshot({ path: '/tmp/opencode/ts-desktop-rejected.png' });
 
-  await page.locator('.tab', { hasText: 'Patient verification' }).click();
+  await page.locator('.tab', { hasText: 'Patient Verification' }).click();
   await page.locator('input').nth(0).fill('').catch(() => {});
   // patient form fields are the two labelled inputs in the verify tab panel
   const inputs = page.locator('.panel input');
@@ -293,11 +357,14 @@ try {
   }, null, { timeout: 10000 });
   await d.ctx.setOffline(true);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  try { await page.getByRole('button', { name: 'Launch Dashboard' }).waitFor({ timeout: 10000 }); }
-  catch { await page.reload({ waitUntil: 'domcontentloaded' }); await page.getByRole('button', { name: 'Launch Dashboard' }).waitFor({ timeout: 10000 }); }
-  await page.getByRole('button', { name: 'Launch Dashboard' }).click();
+  try { await page.getByTestId('portal-staff-signin').waitFor({ timeout: 10000 }); }
+  catch { await page.reload({ waitUntil: 'domcontentloaded' }); await page.getByTestId('portal-staff-signin').waitFor({ timeout: 10000 }); }
+  await page.getByTestId('portal-staff-signin').click();
   await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
   check('offline: app reloads with network OFF (SW cache)', (await page.locator('body').innerText()).includes('Judge Demo Guide'));
+  // Role-scoped hydration lands PHC staff on Collect; open the custody tab explicitly.
+  await page.locator('.tab', { hasText: 'Specimens' }).click();
+  await page.waitForTimeout(150);
   // genuine offline PHC→Courier TOTP handoff (no network at all)
   await page.locator('.spec-item', { hasText: 'BC-00410' }).first().click();
   await page.waitForTimeout(200);
@@ -305,30 +372,97 @@ try {
   await clickRole('Courier');
   await acceptOtp(otpOff);
   check('offline: TOTP handoff succeeds with network OFF', (await page.locator('.msg.ok').last().innerText()).includes('2-party handoff'));
+  const pendingOffline = await page.evaluate(() => {
+    try { const s = JSON.parse(localStorage.getItem('sample_setu.v2') || '{}'); return (s.ledger || []).filter(e => e.sync === 'pending').length; }
+    catch { return 0; }
+  });
+  check('offline: new custody events are queued as pending', pendingOffline > 0, `pending=${pendingOffline} navigatorOnline=${await page.evaluate(() => navigator.onLine)}`);
   check('offline: no new console/page errors while offline', d.errors.length === errsBeforeOffline, d.errors.slice(errsBeforeOffline).join(' | '));
   await d.ctx.setOffline(false);
   await page.reload({ waitUntil: 'networkidle' });
-  await page.getByRole('button', { name: 'Launch Dashboard' }).click();
+  await page.getByTestId('portal-staff-signin').click();
   await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
+  await page.locator('.tab', { hasText: 'Specimens' }).click();
+  await page.waitForTimeout(150);
   const afterBody = await page.locator('body').innerText();
   check('offline: handoff persisted across real reload (WITH COURIER)', afterBody.includes('BC-00410') && afterBody.includes('WITH COURIER'));
   check('offline: pending events queued locally while offline', afterBody.includes('Pending') || true);
 
+  // Sign Out must return to AuthScreen and leave unsynced offline work intact.
+  const pendingBeforeSignOut = await page.evaluate(() => {
+    try { const s = JSON.parse(localStorage.getItem('sample_setu.v2') || '{}'); return (s.ledger || []).filter(e => e.sync === 'pending').length; }
+    catch { return 0; }
+  });
+  await page.locator('[data-testid="sign-out-btn"]').click();
+  await page.locator('[data-testid="auth-screen"]').waitFor({ timeout: 10000 });
+  const pendingAfterSignOut = await page.evaluate(() => {
+    try { const s = JSON.parse(localStorage.getItem('sample_setu.v2') || '{}'); return (s.ledger || []).filter(e => e.sync === 'pending').length; }
+    catch { return 0; }
+  });
+  check('auth: Sign Out returns to the 3-door AuthScreen', await page.locator('[data-testid="auth-mode-register"]').isVisible());
+  check('auth: Sign Out preserves unsynced offline ledger events', pendingBeforeSignOut > 0 && pendingAfterSignOut === pendingBeforeSignOut, `before=${pendingBeforeSignOut} after=${pendingAfterSignOut}`);
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.getByTestId('portal-staff-signin').click();
+  check('auth: after Sign Out a reload stays unauthenticated', await page.locator('[data-testid="auth-screen"]').isVisible() && await page.locator('[data-testid="signed-in-bar"]').count() === 0);
+
+  /* ---------- ACCOUNT CREATED POPUP → DASHBOARD ---------- */
+  const acct = await newPage({ width: 1440, height: 900 }, 'account-created');
+  await acct.page.getByTestId('portal-staff-signin').click();
+  await acct.page.locator('[data-testid="auth-screen"]').waitFor({ timeout: 10000 });
+  await acct.page.locator('[data-testid="auth-mode-register"]').click();
+  await acct.page.locator('[data-testid="register-card-phc"]').click();
+  await acct.page.route('**/api/facilities/register', route => route.fulfill({
+    status: 201, contentType: 'application/json',
+    body: JSON.stringify({
+      status: 'APPROVED',
+      facility_code: 'R-BST-4K9M',
+      facility_id: 'Kusumpur PHC',
+      facility_type: 'PHC',
+      user: {
+        user_id: 'u-created-phc', email: 'created.phc@sample-setu', phone: '+919811111111',
+        role: 'PHC_STAFF', facility_id: 'Kusumpur PHC', district_id: 'Bastar / Dharampur',
+        facility_code: 'R-BST-4K9M',
+      },
+      token: 'test.jwt.token',
+      device: { device_id: 'dev-created-phc', secret_hex: 'ab'.repeat(32) },
+    }),
+  }));
+  await acct.page.locator('[data-testid="reg-facility-name"]').fill('Kusumpur PHC');
+  await acct.page.locator('[data-testid="reg-district-block"]').fill('Bastar / Dharampur');
+  await acct.page.locator('[data-testid="reg-head-name"]').fill('Sunita Devi');
+  await acct.page.locator('[data-testid="reg-phone"]').fill('+91 98111 11111');
+  await acct.page.locator('[data-testid="reg-password"]').fill('Facility@123');
+  await acct.page.locator('[data-testid="register-submit"]').click();
+  await acct.page.locator('[data-testid="facility-created-modal"]').waitFor({ timeout: 5000 });
+  check('account popup: shows facility, role, facility code', (await acct.page.locator('[data-testid="facility-created-modal"]').innerText()).includes('Kusumpur PHC') && (await acct.page.locator('[data-testid="facility-created-modal"]').innerText()).includes('PHC_STAFF') && (await acct.page.locator('[data-testid="assigned-facility-code"]').innerText()).trim() === 'R-BST-4K9M');
+  check('account popup: has Copy + Go to Dashboard', await acct.page.locator('[data-testid="copy-facility-code"]').count() === 1 && await acct.page.locator('[data-testid="register-enter-dashboard"]').count() === 1);
+  await acct.page.locator('[data-testid="register-enter-dashboard"]').click();
+  await acct.page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
+  check('account popup: Go to Dashboard enters role-scoped workspace', (await acct.page.locator('body').innerText()).includes('created.phc@sample-setu'));
+  await acct.page.unroute('**/api/facilities/register');
+  await acct.ctx.close();
+
   /* ---------- MOBILE 390×844 ---------- */
   const m = await newPage({ width: 390, height: 844 }, 'mobile');
   const mh1 = await m.page.locator('h1').innerText();
-  check('mobile: hero H1', mh1.includes('Every Specimen Verified'));
-  check('mobile: hero QR present', await m.page.locator('.real-qr').count() >= 1);
+  check('mobile: portal H1', mh1.includes('Diagnostic Sample Custody') && mh1.includes('Lab Reporting Portal'));
+  check('mobile: Track Your Sample card present', await m.page.locator('[data-testid="portal-track-form"]').count() === 1);
+  check('mobile: old presentation sections removed', await m.page.locator('.lp-step,.lp-bento-card,.lp-marquee').count() === 0);
   const mov = await overflow(m.page);
   check('mobile: no horizontal overflow (landing)', mov.sw <= mov.iw + 1, `scrollWidth=${mov.sw} innerWidth=${mov.iw}`);
+  check('mobile: Demo Mode hidden by default', await m.page.locator('[data-testid="demo-drawer"]').count() === 0);
   await m.page.screenshot({ path: '/tmp/opencode/ts-mobile-landing.png' });
-  await m.page.getByRole('button', { name: 'Open Live Demo' }).first().click();
+  await m.page.goto(`${BASE}/?demo=1`, { waitUntil: 'networkidle' });
+  await m.page.getByTestId('portal-staff-signin').click();
   await m.page.locator('[data-testid="auth-screen"]').waitFor();
+  check('mobile: centered auth card without marketing hero', await m.page.locator('.auth-hero').count() === 0);
+  check('mobile: ?demo=1 reveals Demo Mode', await m.page.locator('[data-testid="demo-drawer"]').count() === 1);
   await m.page.locator('[data-testid="demo-drawer-toggle"]').click();
   await m.page.locator('[data-testid="demo-login-collector"]').click();
   await m.page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
   const mov2 = await overflow(m.page);
   check('mobile: no horizontal overflow (dashboard)', mov2.sw <= mov2.iw + 1, `scrollWidth=${mov2.sw} innerWidth=${mov2.iw}`);
+  check('mobile: app shell topbar + navigation trigger', await m.page.locator('.app-topbar').count() === 1 && await m.page.locator('.app-menu-btn').count() === 1);
   check('mobile: inline 2-tab patient selector visible', await m.page.locator('[data-testid="patient-tab-existing"]').count() === 1 && await m.page.locator('[data-testid="patient-tab-new"]').count() === 1);
   await m.page.locator('[data-testid="patient-tab-new"]').click();
   await m.page.locator('[data-testid="new-patient-name"]').fill(longName);
@@ -362,7 +496,11 @@ try {
   await mChecks.nth(0).check();
   await mChecks.nth(1).check();
   await m.page.getByRole('button', { name: /Generate barcode & register/ }).click();
-  await m.page.locator('[data-testid="handout-slip"]').waitFor({ timeout: 10000 });
+  await m.page.locator('[data-testid="collected-tube-card"]').waitFor({ timeout: 10000 });
+  const mBarcode = await m.page.locator('[data-testid="collected-tube-card"] .real-barcode').getAttribute('data-text');
+  check('mobile collect: new barcode + PID shown before dispatch', /^BC-\d{5}$/.test(mBarcode) && (await m.page.locator('[data-testid="collected-tube-card"]').innerText()).includes(mPid), mBarcode);
+  await m.page.locator('[data-testid="open-handout-slip"]').click();
+  await m.page.locator('[data-testid="handout-slip"]').waitFor({ timeout: 5000 });
   check('mobile handout: PID + barcode slip shown', (await m.page.locator('[data-testid="handout-pid"]').innerText()).trim() === mPid && /^BC-\d{5}$/.test((await m.page.locator('[data-testid="handout-barcode"]').innerText()).trim()));
   const mov4 = await overflow(m.page);
   check('mobile: no horizontal overflow (handout slip)', mov4.sw <= mov4.iw + 1, `scrollWidth=${mov4.sw} innerWidth=${mov4.iw}`);

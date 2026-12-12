@@ -10,11 +10,13 @@ import { syncBatch, normalizeEvent, verifyEventHash } from '../server/sync.js';
 import { createPool, createServer } from '../server/index.js';
 import { seedUsers, DEMO_PASSWORD } from '../server/seed.js';
 import { signEventCanonical } from '../src/lib/codes.js';
+import { ensureTestDb, testDbUrl } from './_db.js';
 
-const URL_DB = process.env.DATABASE_URL || 'postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu';
+let URL_DB = testDbUrl();
 let pool, client, dbOk = false;
 
 before(async () => {
+  try { URL_DB = await ensureTestDb(); } catch (e) { console.log(`# test DB unavailable: ${e.message}`); }
   pool = createPool(URL_DB);
   try {
     client = await pool.connect();

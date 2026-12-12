@@ -122,7 +122,7 @@ export function PrintLabelModal({ spec, onClose }) {
 function stepsFor(scenario, state) {
   const byId = id => state.specimens.find(s => s.id === id);
   if (scenario === 'A') {
-    const pre = state.specimens.find(s => s.status === 'COLLECTED' && s.preSealConfirmed) || byId('BC-00410') || state.specimens[0];
+    const pre = byId('BC-00410') || state.specimens.find(s => s.status === 'COLLECTED' && s.preSealConfirmed) || state.specimens[0];
     const s = pre;
     const st = s?.status;
     const order = { COLLECTED: 1, WITH_COURIER: 2, RECEIVED: 3, QC_ACCEPTED: 4, RESULT_LOCKED: 5, AUTHORISED: 6, REJECTED: 3, QUARANTINED: 3 };

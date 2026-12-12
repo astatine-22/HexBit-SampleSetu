@@ -4,13 +4,16 @@ import assert from 'node:assert/strict';
 import * as D from '../src/lib/domain.js';
 import { createPool, createServer } from '../server/index.js';
 import { migrate } from '../server/migrate.js';
-import { seedUsers, DEMO_PASSWORD } from '../server/seed.js';
+import { seedUsers, seedPatients, DEMO_PASSWORD } from '../server/seed.js';
+import { buildSeedPatients, assertValidSeedPatients, LEGACY_PATIENT_CODES } from '../server/data/seedPatients.js';
 import { createRateLimiter } from '../server/security.js';
+import { ensureTestDb, testDbUrl } from './_db.js';
 
-const URL_DB = process.env.DATABASE_URL || 'postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu';
+let URL_DB = testDbUrl();
 let pool, dbOk = false, base, server;
 
 before(async () => {
+  try { URL_DB = await ensureTestDb(); } catch (e) { console.log(`# test DB unavailable: ${e.message}`); }
   pool = createPool(URL_DB);
   try { await pool.query('SELECT 1'); dbOk = true; }
   catch (e) { console.log(`# patient-intake tests SKIPPED: ${e.message}`); }
@@ -204,4 +207,81 @@ test('server RBAC: facility intake/delta allowed; courier/lab/pathologist get 40
   const uniquePhone = (await pool.query(
     "SELECT indexdef FROM pg_indexes WHERE schemaname='public' AND tablename='patient_pii' AND indexdef ILIKE '%phone%'")).rows;
   assert.equal(uniquePhone.length, 0, 'patient_pii must never have a phone UNIQUE index');
+});
+
+test('Stage 3: 40 reference patients are deterministic, valid Crockford PIDs, guardian-complete', () => {
+  const rows = assertValidSeedPatients(buildSeedPatients());
+  assert.equal(rows.length, 40);
+  assert.deepEqual(rows.map(r => r.sourceToken), Array.from({ length: 40 }, (_, i) => `PT-${String(i + 1).padStart(3, '0')}`));
+
+  const prefixes = { Semra: 'SMR', Gondpara: 'GND', Pipariya: 'PPR', Mohgaon: 'MHG', Bhakhara: 'BHK' };
+  const minorTokens = [];
+  for (const [i, row] of rows.entries()) {
+    const check = D.validatePidCheck(row.patient_code);
+    assert.equal(check.valid, true, `${row.sourceToken} ${row.patient_code}`);
+    assert.equal(check.legacy, false);
+    assert.equal(row.patient_code.length, 13, 'PAT-XXX-XXXXX is 13 chars');
+    assert.equal(row.code, row.patient_code);
+    assert.equal(row.phone, `+91 00000 ${String(i + 1).padStart(5, '0')}`);
+    assert.equal(row.sex === 'M' || row.sex === 'F', true);
+    assert.equal(row.consent, true);
+    assert.equal(row.patient_code.slice(4, 7), prefixes[row.facility.split(' ')[0]], `${row.facility} prefix`);
+    if (row.minorStatus === 'Minor') {
+      minorTokens.push(row.sourceToken);
+      assert.ok(row.guardianName && row.guardianName.length > 2, `${row.sourceToken} guardian`);
+      assert.ok(Number(row.age) < 18);
+    } else {
+      assert.equal(row.guardianName, '');
+    }
+    assert.ok(row.preferredLanguage && row.noticePreference && row.abhaStatus);
+  }
+  assert.deepEqual(minorTokens, ['PT-003', 'PT-006', 'PT-010', 'PT-013', 'PT-019', 'PT-022', 'PT-027', 'PT-031', 'PT-040']);
+  assert.equal(new Set(rows.map(r => r.name)).size, 40, 'names are unique per row');
+  assert.equal(new Set(rows.map(r => r.patient_code)).size, 40, 'PIDs are unique per row');
+});
+
+test('Stage 3: seedPatients encrypts 40 rows; ACT-COL-01 sees PT-001..PT-008 at Semra', async (t) => {
+  if (!guard(t)) return;
+  const seeded = await seedPatients(pool);
+  assert.equal(seeded, 40);
+
+  const facilities = [...new Set(buildSeedPatients().map(r => r.facility))];
+  const rows = (await pool.query(
+    'SELECT patient_code, facility_id, encrypted_pii FROM patient_pii WHERE facility_id = ANY($1::text[])',
+    [facilities])).rows;
+  assert.ok(rows.length >= 40);
+  const names = new Set(buildSeedPatients().map(r => r.name));
+  for (const row of rows) {
+    assert.match(row.encrypted_pii, /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/);
+    assert.ok(!LEGACY_PATIENT_CODES.includes(row.patient_code), `legacy code ${row.patient_code} must be removed`);
+    for (const name of names) assert.ok(!row.encrypted_pii.includes(name), 'plaintext name leaked');
+  }
+  const legacyRows = (await pool.query(
+    "SELECT count(*)::int AS n FROM patient_pii WHERE patient_code IN ('PAT-2214','PAT-1987','PAT-2301','PAT-1755')")).rows[0].n;
+  assert.equal(legacyRows, 0);
+
+  const actor = await login('ACT-COL-01', 'dev-actor-col-01');
+  assert.equal(actor.user.actor_token, 'ACT-COL-01');
+  assert.equal(actor.user.user_id, 'ACT-COL-01');
+  assert.equal(actor.user.role, 'PHC_STAFF');
+  assert.equal(actor.user.facility_id, 'Semra Rural PHC');
+  assert.equal(actor.user.hpr_id, 'SYN-HPR-N01');
+  assert.match(actor.user.languages_known, /Chhattisgarhi/);
+  assert.equal(actor.user.allowed_signature_type, 'QR-OTP attestation');
+
+  // Sign-in also works by email, and the same actor surface comes back.
+  const actorByEmail = await login('act-col-01@sample-setu.in', 'dev-actor-col-01b');
+  assert.equal(actorByEmail.user.actor_token, 'ACT-COL-01');
+
+  const listed = await call('GET', '/api/patients?limit=200', actor);
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.equal(listed.body.patients.length, 8, 'Semra has exactly 8 reference patients');
+  const tokens = listed.body.patients.map(p => p.pii.sourceToken).sort();
+  assert.deepEqual(tokens, Array.from({ length: 8 }, (_, i) => `PT-${String(i + 1).padStart(3, '0')}`));
+  for (const p of listed.body.patients) {
+    assert.equal(p.facility_id, 'Semra Rural PHC');
+    assert.match(p.patient_code, /^PAT-SMR-[0-9A-HJKMNP-TV-Z]{5}$/);
+    assert.equal(D.validatePidCheck(p.patient_code).valid, true);
+  }
+  assert.equal(listed.body.patients.filter(p => p.pii.minorStatus === 'Minor').length, 2, 'PT-003 + PT-006');
 });

@@ -6,11 +6,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createPool, createServer } from '../server/index.js';
 import { migrate, MIGRATIONS_DIR } from '../server/migrate.js';
+import { ensureTestDb, testDbUrl } from './_db.js';
 
-const URL_DB = process.env.DATABASE_URL || 'postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu';
+let URL_DB = testDbUrl();
 let pool, dbOk = false;
 
 before(async () => {
+  try { URL_DB = await ensureTestDb(); } catch (e) { console.log(`# test DB unavailable: ${e.message}`); }
   pool = createPool(URL_DB);
   try { await pool.query('SELECT 1'); dbOk = true; } catch (e) { console.log(`# migrations tests SKIPPED: ${e.message}`); }
 });

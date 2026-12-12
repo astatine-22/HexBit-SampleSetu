@@ -44,13 +44,20 @@ CREATE TABLE IF NOT EXISTS specimens (
 -- Stage 8: facility-scoped users + per-device provisioning keys
 CREATE TABLE IF NOT EXISTS users (
   user_id        TEXT PRIMARY KEY,
+  name           TEXT,
   email          TEXT UNIQUE NOT NULL,
   password_hash  TEXT NOT NULL,
   role           TEXT NOT NULL CHECK (role IN ('PHC_STAFF','COURIER','LAB_TECH','PATHOLOGIST','SUPERVISOR_MO','DISTRICT_ADMIN')),
   facility_id    TEXT,
   district_id    TEXT NOT NULL,
+  facility_code  TEXT,
   totp_2fa_secret TEXT,
-  active         BOOLEAN DEFAULT TRUE
+  active         BOOLEAN DEFAULT TRUE,
+  actor_token    TEXT,
+  hpr_id         TEXT,
+  languages_known TEXT,
+  device_channel TEXT,
+  allowed_signature_type TEXT
 );
 
 CREATE TABLE IF NOT EXISTS device_keys (
@@ -65,6 +72,15 @@ CREATE TABLE IF NOT EXISTS device_keys (
 
 -- Stage 10: phones (SMS/USSD), SLA dispatch tracking, alerts + notification outbox
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT;
+-- Stage 3: SMS-only field couriers (no password / invite; POST /api/sms/inbound only).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS sms_only BOOLEAN NOT NULL DEFAULT FALSE;
+-- Stage 3: actor registry details (ACT-* seed rows + Profile surface).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS actor_token TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS hpr_id TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS languages_known TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS device_channel TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS allowed_signature_type TEXT;
+CREATE INDEX IF NOT EXISTS idx_users_phone_active ON users (phone) WHERE active = TRUE;
 ALTER TABLE specimens ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS exception_alerts (
@@ -139,3 +155,61 @@ CREATE TABLE IF NOT EXISTS staff_invites (
   used_at     TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_staff_invites_expires ON staff_invites (expires_at);
+
+-- Stage 16 (onboarding): public PHC/LAB facility registration awaiting approval.
+CREATE TABLE IF NOT EXISTS facility_requests (
+  request_id     TEXT PRIMARY KEY,
+  facility_type  TEXT NOT NULL CHECK (facility_type IN ('PHC','LAB')),
+  facility_name  TEXT NOT NULL,
+  district_block TEXT NOT NULL,
+  facility_code  TEXT NOT NULL,
+  head_name      TEXT NOT NULL,
+  phone          TEXT NOT NULL,
+  password_hash  TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (status IN ('PENDING_APPROVAL','APPROVED','REJECTED')),
+  reviewed_by    TEXT,
+  reviewed_at    TIMESTAMPTZ,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_facility_requests_status_created ON facility_requests (status, created_at DESC);
+
+-- Stage 1 (catalog): facilities, test rules and rejection taxonomy.
+CREATE TABLE IF NOT EXISTS facilities (
+  facility_id          TEXT PRIMARY KEY,
+  facility_code        TEXT UNIQUE NOT NULL,
+  facility_name        TEXT NOT NULL,
+  facility_type        TEXT NOT NULL,
+  block_district       TEXT,
+  state                TEXT,
+  registration_regime  TEXT,
+  registration_status  TEXT,
+  last_verified_date   TEXT,
+  hfr_id               TEXT,
+  bmw_cbwtf_tieup      TEXT,
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS test_catalog (
+  test_id             TEXT PRIMARY KEY,
+  test_name           TEXT NOT NULL,
+  discipline          TEXT,
+  specimen_type       TEXT,
+  temp_min_c          NUMERIC,
+  temp_max_c          NUMERIC,
+  max_hours_cold_box  NUMERIC,
+  max_hours_room_temp NUMERIC,
+  min_volume_ml       NUMERIC,
+  recommended_volume_ml NUMERIC,
+  sensitive_category  TEXT,
+  notifiable_flag     BOOLEAN NOT NULL DEFAULT FALSE,
+  rule_json           JSONB NOT NULL DEFAULT '{}'::jsonb,
+  catalog_version     TEXT NOT NULL,
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS rejection_reasons (
+  code                    TEXT PRIMARY KEY,
+  reason                  TEXT NOT NULL,
+  applies_to              TEXT,
+  system_flag_behaviour   TEXT,
+  required_decision_maker TEXT,
+  required_follow_up      TEXT
+);

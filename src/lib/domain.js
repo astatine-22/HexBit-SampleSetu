@@ -1,4 +1,5 @@
 import { sha256Hex, sha256Bytes, hmacSha256Bytes } from './sha256.js';
+import referenceCatalog from './referenceCatalog.json' with { type: 'json' };
 
 export const GENESIS = '0000000000000000000000000000000000000000000000000000000000000000';
 export const TEMP_MIN = 2, TEMP_MAX = 8; // cold-chain window °C (2–8°C refrigerated transport)
@@ -25,6 +26,118 @@ export const TEST_TYPE_LABELS = {
 export const MIN_VOLUME_ML = { 'Complete Blood Count':3, 'Malaria Smear + RDT':2, 'Sputum AFB':5, 'Serum Biochemistry':4, 'Dengue NS1 Antigen':3 };
 export const PHCS = ['Rampur PHC','Kusumpur PHC','Dharampur CHC','Belkheda PHC'];
 
+/* ---------- Stage 1 clinical reference catalog ---------- */
+const catalogKey = value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const CATALOG_TESTS = Array.isArray(referenceCatalog.tests) ? referenceCatalog.tests : [];
+export const REFERENCE_TESTS = CATALOG_TESTS;
+export const REFERENCE_FACILITIES = Array.isArray(referenceCatalog.facilities) ? referenceCatalog.facilities : [];
+const CATALOG_BY_ID = new Map(CATALOG_TESTS.map(t => [t.test_id, t]));
+const CATALOG_INDEX = new Map();
+for (const t of CATALOG_TESTS) {
+  for (const key of [t.test_id, t.test_name, ...(t.alternate_names || [])]) {
+    if (key) CATALOG_INDEX.set(catalogKey(key), t);
+  }
+}
+for (const [legacy, testId] of Object.entries(referenceCatalog.legacyAliases || {})) {
+  const rule = CATALOG_BY_ID.get(testId);
+  if (rule) CATALOG_INDEX.set(catalogKey(legacy), rule);
+}
+
+export function lookupTestRule(testNameOrId) {
+  if (testNameOrId && typeof testNameOrId === 'object') {
+    const candidate = testNameOrId.test_id || testNameOrId.testType || testNameOrId.test_name;
+    return candidate ? lookupTestRule(candidate) : null;
+  }
+  return CATALOG_INDEX.get(catalogKey(testNameOrId)) || null;
+}
+
+export function minVolumeFor(testNameOrId, patientAgeYears = null) {
+  const original = String(testNameOrId || '').trim();
+  const legacyKey = Object.keys(MIN_VOLUME_ML).find(k => k.toLowerCase() === original.toLowerCase());
+  const hasAge = patientAgeYears !== null && patientAgeYears !== undefined && String(patientAgeYears).trim() !== '';
+  const rule = lookupTestRule(testNameOrId);
+  if (!rule) return legacyKey ? MIN_VOLUME_ML[legacyKey] : null;
+  const age = hasAge ? Number(patientAgeYears) : NaN;
+  if (Number.isFinite(age)) {
+    if (age < 1 && Number.isFinite(rule.neonatal_min)) return rule.neonatal_min;
+    if (age < 18 && Number.isFinite(rule.pediatric_min)) return rule.pediatric_min;
+  }
+  return legacyKey ? MIN_VOLUME_ML[legacyKey] : Number.isFinite(rule.min_volume_ml) ? rule.min_volume_ml : null;
+}
+
+export function tempWindowFor(testNameOrId) {
+  const rule = lookupTestRule(testNameOrId);
+  if (!rule) {
+    return {
+      minC: TEMP_MIN, maxC: TEMP_MAX, allowColdBox: true, allowRoomTemp: true,
+      maxHoursColdBox: null, maxHoursRoomTemp: null, maxHoursAtRange: null,
+      dryIceRequired: false, lightSensitive: false, doNotRefrigerate: false,
+    };
+  }
+  return {
+    minC: Number.isFinite(rule.temp_min_c) ? rule.temp_min_c : TEMP_MIN,
+    maxC: Number.isFinite(rule.temp_max_c) ? rule.temp_max_c : TEMP_MAX,
+    allowColdBox: rule.allow_cold_box !== false,
+    allowRoomTemp: rule.allow_room_temp !== false,
+    maxHoursColdBox: Number.isFinite(rule.max_hours_cold_box) ? rule.max_hours_cold_box : null,
+    maxHoursRoomTemp: Number.isFinite(rule.max_hours_room_temp) ? rule.max_hours_room_temp : null,
+    maxHoursAtRange: Number.isFinite(rule.max_hours_at_range) ? rule.max_hours_at_range : null,
+    dryIceRequired: rule.dry_ice_required === true,
+    lightSensitive: rule.light_sensitive === true,
+    doNotRefrigerate: rule.do_not_refrigerate === true,
+  };
+}
+
+/** Advisory only: returns flags for human review. Never changes specimen status. */
+export function assessSpecimenHandling(spec, observedTempC, elapsedHours = 0) {
+  const testName = spec?.testType || spec?.test_type || spec?.test || spec;
+  const rule = lookupTestRule(testName);
+  const window = tempWindowFor(testName);
+  const flags = [];
+  const temp = Number(observedTempC);
+  const elapsed = Number(elapsedHours);
+  const labAction = rule?.lab_action || 'Notify the authorised decision-maker; do not auto-reject.';
+  const frozenWindow = window.maxC < 0;
+  if (Number.isFinite(temp)) {
+    if (temp < window.minC || temp > window.maxC) {
+      flags.push({
+        code: 'TEMP_OUT_OF_RANGE', severity: 'high',
+        message: `${temp}°C is outside the expected ${window.minC}–${window.maxC}°C window for ${rule?.test_name || testName}.`,
+        labAction,
+      });
+    }
+    if (!frozenWindow && window.doNotRefrigerate && temp <= 8) {
+      flags.push({
+        code: 'DO_NOT_REFRIGERATE', severity: 'critical',
+        message: `${rule?.test_name || testName} must not be refrigerated or placed on ice (observed ${temp}°C).`,
+        labAction,
+      });
+    }
+    if (!frozenWindow && window.allowColdBox === false && temp >= 2 && temp <= 8) {
+      flags.push({
+        code: 'COLD_BOX_NOT_ALLOWED', severity: 'critical',
+        message: `This test is not suitable for a 2–8°C ice-pack cold box (observed ${temp}°C).`,
+        labAction,
+      });
+    }
+  }
+  if (Number.isFinite(temp) && Number.isFinite(elapsed)) {
+    const maxHours = frozenWindow
+      ? window.maxHoursAtRange
+      : temp >= 2 && temp <= 8 ? window.maxHoursColdBox : window.maxHoursRoomTemp;
+    if (Number.isFinite(maxHours) && elapsed > maxHours) {
+      flags.push({
+        code: 'TRANSIT_WINDOW_EXCEEDED', severity: 'medium',
+        message: `Elapsed ${elapsed}h exceeds the ${maxHours}h transport window for ${rule?.test_name || testName}.`,
+        labAction,
+      });
+    }
+  }
+  return { ok: flags.length === 0, flags };
+}
+
+export const referenceCatalogVersion = referenceCatalog.catalogVersion;
+
 /* ---------- Crockford Base32 patient IDs (typo-proof) ----------
    Alphabet excludes O/I/L/U. The final check character is computed from the
    3-char PHC code + 4-char random body so a single substituted character (and
@@ -38,6 +151,23 @@ const PHC_CODE_MAP = {
   'Kusumpur PHC': 'KSP',
   'Dharampur CHC': 'DHR',
   'Belkheda PHC': 'BLK',
+  // Stage 3 reference panel (referenceCatalog.json facilities)
+  'Semra Rural PHC': 'SMR',
+  'Gondpara Rural PHC': 'GND',
+  'Pipariya Border PHC': 'PPR',
+  'Mohgaon Tribal PHC': 'MHG',
+  'Bhakhara Block CHC': 'BHK',
+};
+/** Facility registry IDs → human-readable facility names (referenceCatalog). */
+export const FAC_ID_TO_NAME = {
+  'FAC-PHC-01': 'Semra Rural PHC',
+  'FAC-PHC-02': 'Gondpara Rural PHC',
+  'FAC-PHC-03': 'Pipariya Border PHC',
+  'FAC-PHC-04': 'Mohgaon Tribal PHC',
+  'FAC-CHC-05': 'Bhakhara Block CHC',
+  'FAC-LAB-01': 'Dhamtari District Referral Lab',
+  'FAC-LAB-02': 'Mahanadi Diagnostics Private Lab',
+  'FAC-LAB-03': 'Bastar Regional Medical College Lab',
 };
 export function phcCodePrefix(phcName) {
   return PHC_CODE_MAP[phcName] || 'PHC';
@@ -143,7 +273,27 @@ export function findSoftDuplicate(patients = [], { name, phone } = {}) {
   return null;
 }
 export const LABS = ['District Lab','Mission Hospital Lab','Medical College Lab'];
-export const QC_REJECT_REASONS = ['Insufficient volume','Haemolysed sample','Temperature excursion','Broken / leaking seal','Wrong container or label mismatch','Delayed beyond stability window'];
+const LEGACY_QC_REJECT_REASONS = ['Insufficient volume','Haemolysed sample','Temperature excursion','Broken / leaking seal','Wrong container or label mismatch','Delayed beyond stability window'];
+export const REJECTION_REASONS = Array.isArray(referenceCatalog.rejectionReasons) ? referenceCatalog.rejectionReasons : [];
+export const QC_REJECT_CODES = REJECTION_REASONS.map(r => r.code);
+export const QC_REJECT_REASONS = [...LEGACY_QC_REJECT_REASONS, ...REJECTION_REASONS.flatMap(r => [r.code, `${r.code}: ${r.reason}`])];
+export function lookupRejectionReason(value) {
+  const key = String(value || '').trim().toLowerCase();
+  return REJECTION_REASONS.find(r => r.code.toLowerCase() === key
+    || r.reason.toLowerCase() === key
+    || `${r.code.toLowerCase()}: ${r.reason.toLowerCase()}` === key) || null;
+}
+function resolveRejectionReason(value) {
+  const input = String(value || '').trim();
+  if (!input) return null;
+  const byCode = lookupRejectionReason(input);
+  if (byCode) return { code: byCode.code, reason: byCode.reason, legacy: LEGACY_QC_REJECT_REASONS.includes(input) };
+  if (LEGACY_QC_REJECT_REASONS.includes(input)) {
+    const match = REJECTION_REASONS.find(r => input.toLowerCase().includes(r.reason.toLowerCase()));
+    return { code: match?.code || null, reason: input, legacy: true };
+  }
+  return null;
+}
 export const DELAY_REASONS = ['Vehicle breakdown','Road / weather disruption','Courier delayed at another facility','Cold-box problem'];
 export const STATUSES = ['COLLECTED','WITH_COURIER','RECEIVED','QC_ACCEPTED','RESULT_LOCKED','AUTHORISED','QUARANTINED','REJECTED'];
 export const SLA_HOURS = 24, STUCK_COURIER_HOURS = 6, STUCK_PICKUP_HOURS = 12;
@@ -244,15 +394,22 @@ export function createSpecimen(stateIn, input, actor, role) {
   requireRole(role, ['collector'], 'Registering a specimen');
   const pidCheck = validatePidCheck(input.patCode);
   if (!pidCheck.valid) throw new Error(`${pidCheck.reason} Use the patient selector to generate a valid pseudonymised code (no names).`);
-  if (!TEST_TYPES.includes(input.testType)) throw new Error('Pick a test type.');
+  const rule = lookupTestRule(input.testType);
+  if (!rule) throw new Error('Pick a test type from the reference catalog.');
   if (!input.sealIntact) throw new Error('Pre-seal check failed: confirm the tamper-evident seal is intact before registering.');
   if (!input.coldPackOk) throw new Error('Pre-seal check failed: conditioned cold packs / cold box must be confirmed before dispatch.');
   const temp = Number(input.packTemp);
   if (!Number.isFinite(temp)) throw new Error('Enter the packing temperature (°C).');
-  const minVol = MIN_VOLUME_ML[input.testType];
+  const patientAge = input.patientAgeYears ?? input.age ?? null;
+  const minVol = minVolumeFor(input.testType, patientAge);
   const volume = Number(input.volumeMl);
   if (!Number.isFinite(volume) || volume <= 0) throw new Error(`Enter the collected volume (mL). ${input.testType} needs at least ${minVol} mL.`);
   if (volume < minVol) throw new Error(`Inadequate volume: ${volume} mL collected, ${input.testType} requires ≥ ${minVol} mL. Registration blocked — recollect before sealing (prevents a wasted journey that would be rejected at the lab).`);
+  const window = tempWindowFor(input.testType);
+  const frozenWindow = window.maxC < 0;
+  if (!frozenWindow && window.doNotRefrigerate && temp <= 8) {
+    throw new Error(`${input.testType} must not be refrigerated or cold-packed. Transport at ${window.minC}–${window.maxC}°C ${window.maxC >= 30 ? 'dry ambient' : 'ambient'} — do not use ice packs or a 2–8°C cold box.`);
+  }
   const id = specimenIdFor(state.nextSeq++);
   const ts = new Date().toISOString();
   const s = {
@@ -261,15 +418,21 @@ export function createSpecimen(stateIn, input, actor, role) {
     holder: actor, courier: null, receivedBy: null, assignedLab: input.assignedLab || 'District Lab',
     volumeMl: volume, coldPackOk: true, preSealConfirmed: true,
     tempReadings: [{ t: ts, temp, by: actor, note: 'at packing' }],
-    excursion: !inTempRange(temp), result: null, resultHash: null,
+    excursion: temp < window.minC || temp > window.maxC || (!frozenWindow && window.doNotRefrigerate && temp <= 8), result: null, resultHash: null,
     authorisedBy: null, authorisedAt: null, qc: null,
     dispatchedAt: null, receivedAt: null, delays: [], recollectionOf: input.recollectionOf || null,
     pendingOtpHash: null, pendingOtpCounter: null, handoffStage: 0, // 0 none, 1 collector→courier, 2 courier→lab
   };
   state.specimens.unshift(s);
+  const transport = window.doNotRefrigerate
+    ? `${window.minC}–${window.maxC}°C ambient (no refrigeration)`
+    : window.maxC <= 0 ? `${window.minC}–${window.maxC}°C frozen` : `${window.minC}–${window.maxC}°C transport`;
   appendEvent(state, { specimenId: id, type: 'COLLECTED', actor, role, ts,
-    payload: `${input.testType} · ${input.phc} · ${volume}mL (min ${minVol}) · cold pack ✓ · pack ${temp}°C · seal intact · patient ${s.patCode}${s.recollectionOf ? ` · RECOLLECTION of ${s.recollectionOf}` : ''} · → ${s.assignedLab}` });
+    payload: `${input.testType} · ${input.phc} · ${volume}mL (min ${minVol}) · ${transport} · pack ${temp}°C · seal intact · patient ${s.patCode}${s.recollectionOf ? ` · RECOLLECTION of ${s.recollectionOf}` : ''} · → ${s.assignedLab}` });
   return { state, specimen: s };
+}
+export function collectSpecimen(stateIn, input, actor, role) {
+  return createSpecimen(stateIn, input, actor, role);
 }
 
 /* ---------- 2-party offline OTP handoff ---------- */
@@ -337,12 +500,15 @@ export function recordTemp(stateIn, id, tempInput, actor, role) {
   requireRole(role, ['collector','courier','labtech'], 'Recording a temperature');
   const temp = Number(tempInput);
   if (!Number.isFinite(temp)) throw new Error('Enter a temperature number.');
+  const window = tempWindowFor(s.testType);
+  const frozenWindow = window.maxC < 0;
+  const bad = temp < window.minC || temp > window.maxC || (!frozenWindow && window.doNotRefrigerate && temp <= 8);
   const ts = new Date().toISOString();
   s.tempReadings.push({ t: ts, temp, by: actor, note: 'transit/lab reading' });
-  const bad = !inTempRange(temp);
   if (bad) s.excursion = true;
+  const range = `${window.minC}–${window.maxC}°C${window.doNotRefrigerate && !frozenWindow ? ' ambient (do not refrigerate)' : frozenWindow ? ' frozen' : ''}`;
   appendEvent(state, { specimenId: id, type: bad ? 'TEMP_EXCURSION' : 'TEMP_OK', actor, role, ts,
-    payload: `${temp}°C ${bad ? `— OUTSIDE 2–8°C cold chain! Specimen flagged` : '— within 2–8°C'}` });
+    payload: `${temp}°C ${bad ? `— OUTSIDE ${range}! Specimen flagged` : `— within ${range}`}` });
   return state;
 }
 
@@ -368,20 +534,27 @@ export function qcAccept(stateIn, id, actor, role) {
   if (s.status !== 'RECEIVED') throw new Error(`QC requires a received specimen (current: ${s.status}).`);
   s.qc = { result: 'ACCEPT', reason: '', by: actor, at: new Date().toISOString() };
   s.status = 'QC_ACCEPTED';
+  const w = tempWindowFor(s.testType);
+  const frozen = w.maxC < 0;
+  const chainLabel = frozen ? `${w.minC}–${w.maxC}°C frozen chain` : w.doNotRefrigerate ? `${w.minC}–${w.maxC}°C ambient (do not refrigerate)` : `cold chain within ${w.minC}–${w.maxC}°C`;
   appendEvent(state, { specimenId: id, type: 'QC_ACCEPTED', actor, role,
-    payload: `Lab QC passed (volume ${s.volumeMl ?? '?'}mL, seal ${s.sealIntact ? 'intact' : 'BROKEN'}, ${s.excursion ? '⚠ excursion on record — authorisation gate will still apply' : 'cold chain within 2–8°C'}) · released to testing` });
+    payload: `Lab QC passed (volume ${s.volumeMl ?? '?'}mL, seal ${s.sealIntact ? 'intact' : 'BROKEN'}, ${s.excursion ? '⚠ excursion on record — authorisation gate will still apply' : chainLabel}) · released to testing` });
   return state;
 }
-export function qcReject(stateIn, id, reason, actor, role) {
+export function qcReject(stateIn, id, reasonInput, actor, role, bmwBagRef = '') {
   const state = clone(stateIn);
   const s = getSpecimen(state, id);
   requireRole(role, ['labtech'], 'QC-rejecting a specimen');
-  if (!QC_REJECT_REASONS.includes(reason)) throw new Error('Pick a QC rejection reason (fixed taxonomy — auditable metrics).');
+  const input = reasonInput && typeof reasonInput === 'object' ? reasonInput : { reason: reasonInput, bmwBagRef };
+  const resolved = resolveRejectionReason(input.reason || input.code);
+  if (!resolved) throw new Error('Pick a QC rejection reason from RJ-01…RJ-10 (legacy reason labels also accepted).');
   if (s.status !== 'RECEIVED' && s.status !== 'QC_ACCEPTED') throw new Error(`QC rejection requires a received specimen (current: ${s.status}).`);
-  s.qc = { result: 'REJECT', reason, by: actor, at: new Date().toISOString() };
+  const bagRaw = input.bmwBagRef ?? bmwBagRef;
+  const bag = String(typeof bagRaw === 'object' && bagRaw !== null ? bagRaw.bmwBagRef || '' : bagRaw || '').trim() || null;
+  s.qc = { result: 'REJECT', reason: resolved.reason, code: resolved.code, bmwBagRef: bag, by: actor, at: new Date().toISOString() };
   s.status = 'REJECTED'; // terminal: structurally blocks testing/authorisation/patient release
   appendEvent(state, { specimenId: id, type: 'QC_REJECTED', actor, role,
-    payload: `REJECTED at lab QC — ${reason}. No report can ever be issued for ${id}; supervising clinician to order recollection.` });
+    payload: `REJECTED at lab QC — ${resolved.code ? `${resolved.code}: ` : ''}${resolved.reason}${bag ? ` · BMW disposal ${bag}` : ''}. No report can ever be issued for ${id}; supervising clinician to order recollection.` });
   return state;
 }
 
@@ -429,7 +602,7 @@ export function orderRecollection(stateIn, id, actor, role) {
 export function reassign(stateIn, id, { toLab, toCourier } = {}, actor, role) {
   const state = clone(stateIn);
   const s = getSpecimen(state, id);
-  requireRole(role, ['supervisor'], 'Reassigning a specimen');
+  requireRole(role, ['supervisor', 'auditor'], 'Reassigning a specimen');
   if (['AUTHORISED','REJECTED','QUARANTINED','RESULT_LOCKED'].includes(s.status)) throw new Error(`A ${s.status} specimen cannot be reassigned — recollection is the exception path.`);
   const changes = [];
   if (toLab && LABS.includes(toLab) && toLab !== s.assignedLab) { changes.push(`lab ${s.assignedLab} → ${toLab}`); s.assignedLab = toLab; }

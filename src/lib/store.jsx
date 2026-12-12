@@ -2,15 +2,23 @@ import React, { createContext, useContext, useEffect, useMemo, useRef, useState 
 import * as D from './domain.js';
 import { signEventCanonical } from './codes.js';
 import { sha256Hex } from './sha256.js';
+import { buildSeedPatients, LEGACY_PATIENT_CODES } from '../../server/data/seedPatients.js';
 
 export const SERVER_ROLE = { collector: 'PHC_STAFF', courier: 'COURIER', labtech: 'LAB_TECH', pathologist: 'PATHOLOGIST', supervisor: 'SUPERVISOR_MO', auditor: 'DISTRICT_ADMIN' };
+
+/** Demo Mode is opt-in only: ?demo=1 or VITE_DEMO_MODE=true. */
+export function demoModeFromClient() {
+  const queryDemo = typeof window !== 'undefined'
+    && new URLSearchParams(window.location.search).get('demo') === '1';
+  return queryDemo || import.meta.env?.VITE_DEMO_MODE === 'true';
+}
 export const DEMO_LOGIN = {
-  collector:   { email: 'asha.verma@dharampur.sample-setu',   user_id: 'u-asha-phc',     facility_id: 'Dharampur CHC' },
-  courier:     { email: 'ravi.kumar@sample-setu',              user_id: 'u-ravi-courier', facility_id: 'COURIER_ROUTE_1' },
-  labtech:     { email: 'meena.joshi@districtlab.sample-setu', user_id: 'u-meena-lab',    facility_id: 'District Lab' },
-  pathologist: { email: 'dr.rao@districtlab.sample-setu',      user_id: 'u-rao-path',     facility_id: 'District Lab' },
-  supervisor:  { email: 'dr.tigga@dharampur.sample-setu',      user_id: 'u-tigga-mo',     facility_id: 'Dharampur CHC' },
-  auditor:     { email: 'k.das@district.sample-setu',          user_id: 'u-das-admin',    facility_id: 'District Quality Cell' },
+  collector:   { name: 'Asha Verma',   email: 'asha.verma@dharampur.sample-setu',   user_id: 'u-asha-phc',     facility_id: 'Dharampur CHC',       facility_code: 'R-DHR-0001', phone: '+919876543210' },
+  courier:     { name: 'Ravi Kumar',   email: 'ravi.kumar@sample-setu',              user_id: 'u-ravi-courier', facility_id: 'COURIER_ROUTE_1',     facility_code: 'R-CRG-0001', phone: '+919876543211' },
+  labtech:     { name: 'Meena Joshi',  email: 'meena.joshi@districtlab.sample-setu', user_id: 'u-meena-lab',    facility_id: 'District Lab',        facility_code: 'L-DST-0001', phone: '+919876543212' },
+  pathologist: { name: 'Dr. S. Rao',   email: 'dr.rao@districtlab.sample-setu',      user_id: 'u-rao-path',     facility_id: 'District Lab',        facility_code: 'L-DST-0001', phone: '+919876543213' },
+  supervisor:  { name: 'Dr. P. Tigga', email: 'dr.tigga@dharampur.sample-setu',      user_id: 'u-tigga-mo',     facility_id: 'Dharampur CHC',       facility_code: 'R-DHR-0001', phone: '+919876543214' },
+  auditor:     { name: 'K. Das',       email: 'k.das@district.sample-setu',          user_id: 'u-das-admin',    facility_id: 'District Quality Cell', facility_code: 'R-DQC-0001', phone: '+919876543215' },
 };
 const AUTH_KEY = 'sample_setu.auth.v1';
 function loadAuth() {
@@ -19,9 +27,60 @@ function loadAuth() {
 const PATIENTS_KEY = 'sample_setu.patients.v1';
 const PATIENT_QUEUE_KEY = 'sample_setu.patient_queue.v1';
 export const MAX_CACHED_PATIENTS = D.MAX_CACHED_PATIENTS;
+const LEGACY_PATIENT_SET = new Set(LEGACY_PATIENT_CODES.map(c => String(c).toUpperCase()));
+const REFERENCE_SEED_AT = '2026-12-01T00:00:00.000Z';
+
+/** The 40 deterministic reference patients, tagged so they can be replaced by
+ *  real facility rows as soon as the authenticated server feed returns any. */
+const REFERENCE_PATIENTS = buildSeedPatients().map(p => ({
+  code: p.patient_code,
+  name: p.name,
+  maskedName: maskName(p.name),
+  age: p.age,
+  sex: p.sex,
+  village: p.village,
+  phone: p.phone,
+  dob: '',
+  familyOrAshaPhone: '',
+  bloodGroup: 'Unknown',
+  abhaId: '',
+  abhaStatus: p.abhaStatus,
+  sourceToken: p.sourceToken,
+  minorStatus: p.minorStatus,
+  guardianName: p.guardianName,
+  preferredLanguage: p.preferredLanguage,
+  noticePreference: p.noticePreference,
+  homeFacility: p.homeFacility,
+  facility: p.facility,
+  consent: true,
+  createdAt: REFERENCE_SEED_AT,
+  updatedAt: REFERENCE_SEED_AT,
+  lastUsedAt: REFERENCE_SEED_AT,
+  referenceSeed: true,
+  piiStored: false,
+  syncState: 'reference',
+}));
+
 export function loadPatientCache(raw) {
   const a = Array.isArray(raw) ? raw : [];
-  return D.capPatientCache(a, MAX_CACHED_PATIENTS);
+  // Scrub legacy placeholder rows (old dropdown patients) from cached storage.
+  return D.capPatientCache(a.filter(p => !LEGACY_PATIENT_SET.has(String(p?.code || p?.patient_code || '').toUpperCase())), MAX_CACHED_PATIENTS);
+}
+
+/** Map a decrypted /api/patients row into the local bounded patient cache. */
+function serverPatientToCache(sp, prev) {
+  return {
+    ...(prev || {}),
+    code: String(sp.patient_code || sp.code || '').toUpperCase(),
+    facility: sp.facility_id || prev?.facility || '',
+    ...(sp.pii && typeof sp.pii === 'object' ? sp.pii : {}),
+    maskedName: maskName(sp.pii?.name || prev?.name || prev?.maskedName || ''),
+    updatedAt: sp.updated_at || prev?.updatedAt || new Date().toISOString(),
+    createdAt: sp.created_at || prev?.createdAt || sp.updated_at || new Date().toISOString(),
+    lastUsedAt: prev?.lastUsedAt || sp.updated_at || new Date().toISOString(),
+    referenceSeed: false,
+    piiStored: true, syncState: 'synced',
+  };
 }
 function loadPatients() {
   try { return loadPatientCache(JSON.parse(localStorage.getItem(PATIENTS_KEY) || '[]')); }
@@ -55,11 +114,18 @@ const KEY = 'sample_setu.v2';
 const Ctx = createContext(null);
 
 function load() {
+  let st;
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) return D.sanitizeState(JSON.parse(raw)); // corrupt/shape-invalid → seeded recovery, never a crash
+    if (raw) st = D.sanitizeState(JSON.parse(raw)); // corrupt/shape-invalid → seeded recovery, never a crash
   } catch { /* malformed JSON → seed below */ }
-  return D.seedState();
+  if (!st) st = D.seedState();
+  // On boot, trust the real browser connectivity over a stale cached flag so
+  // an offline reload keeps queueing custody events as pending.
+  if (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean') {
+    st = { ...st, online: navigator.onLine };
+  }
+  return st;
 }
 
 export function StoreProvider({ children }) {
@@ -77,12 +143,100 @@ export function StoreProvider({ children }) {
   useEffect(() => { try { localStorage.setItem(PATIENTS_KEY, JSON.stringify(D.capPatientCache(patients, MAX_CACHED_PATIENTS))); } catch {} }, [patients]);
   useEffect(() => { try { localStorage.setItem(PATIENT_QUEUE_KEY, JSON.stringify(pendingPatients)); } catch {} }, [pendingPatients]);
 
+  // Strict session hydration: verify a cached session when the network is up,
+  // but never throw away a valid offline session. No default user is ever
+  // selected when auth is absent — EntryGate renders AuthScreen.
+  useEffect(() => {
+    let alive = true;
+    if (!auth) return () => { alive = false; };
+    if (!auth.token) {
+      if (!auth.offline) setAuth({ ...auth, offline: true });
+      return () => { alive = false; };
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      if (!auth.offline) setAuth({ ...auth, offline: true });
+      return () => { alive = false; };
+    }
+    (async () => {
+      try {
+        const resp = await fetch('/api/auth/me', {
+          headers: { Authorization: `Bearer ${auth.token}` },
+          signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(3500) : undefined,
+        });
+        if (!alive) return;
+        if (resp.status === 401 || resp.status === 403) {
+          setAuth(null);
+          setMsg({ kind: 'err', text: 'Session expired or device revoked — please sign in again.' });
+          return;
+        }
+        const body = await resp.json().catch(() => null);
+        if (resp.ok && body?.user) {
+          const nextAuth = { ...auth, user: { ...auth.user, ...body.user }, offline: false };
+          setAuth(nextAuth);
+          const fe = Object.entries(SERVER_ROLE).find(([, v]) => v === body.user.role)?.[0];
+          if (fe) setState(s => ({ ...s, role: fe }));
+        }
+      } catch {
+        // Network unreachable → preserve the cached offline session.
+        if (alive && !auth.offline) setAuth({ ...auth, offline: true });
+      }
+    })();
+    return () => { alive = false; };
+  }, []);
+
   // Reflect real browser connectivity into the manual simulation baseline.
   useEffect(() => {
     const on = () => setState(s => ({ ...s, online: navigator.onLine }));
     window.addEventListener('online', on); window.addEventListener('offline', on);
     return () => { window.removeEventListener('online', on); window.removeEventListener('offline', on); };
   }, []);
+
+  // Stage 3: auto-fetch pre-existing patients on boot / sign-in. The reference
+  // panel stays available only while the facility feed has no rows yet (or the
+  // device is offline); once real facility records arrive they win.
+  useEffect(() => {
+    let alive = true;
+    const role = auth?.user?.role;
+    const canList = ['PHC_STAFF', 'SUPERVISOR_MO', 'DISTRICT_ADMIN'].includes(role);
+    if (!auth?.token || !canList) return () => { alive = false; };
+    const offline = auth.offline === true || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    const keepReferenceFallback = () => setPatients(ps => {
+      const real = ps.filter(p => !p.referenceSeed);
+      return D.capPatientCache(real.length ? real : REFERENCE_PATIENTS);
+    });
+    if (offline) { keepReferenceFallback(); return () => { alive = false; }; }
+    (async () => {
+      try {
+        const resp = await fetch('/api/patients?limit=200', {
+          headers: { Authorization: `Bearer ${auth.token}` },
+          signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined,
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const body = await resp.json().catch(() => null);
+        if (!alive || !Array.isArray(body?.patients)) return;
+        const fetched = body.patients.filter(sp => {
+          const code = String(sp?.patient_code || '').toUpperCase();
+          return code && !LEGACY_PATIENT_SET.has(code);
+        });
+        setPatients(ps => {
+          const real = ps.filter(p => !p.referenceSeed);
+          if (!fetched.length) {
+            return D.capPatientCache(real.length ? [...real, ...REFERENCE_PATIENTS] : REFERENCE_PATIENTS);
+          }
+          const byCode = new Map(real.map(p => [p.code, p]));
+          for (const sp of fetched) {
+            const code = String(sp.patient_code || '').toUpperCase();
+            byCode.set(code, serverPatientToCache(sp, byCode.get(code)));
+          }
+          return D.capPatientCache([...byCode.values()]);
+        });
+      } catch {
+        // Unreachable API → keep cached rows when available, else the panel.
+        if (alive) keepReferenceFallback();
+      }
+    })();
+    return () => { alive = false; };
+  }, [auth?.token, auth?.user?.role, auth?.offline, state.online]);
 
   const api = useMemo(() => {
     const run = (fn, okText) => {
@@ -108,17 +262,7 @@ export function StoreProvider({ children }) {
       if (fe) setState(s => ({ ...s, role: fe }));
     };
     const patientFetchSignal = () => (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined);
-    const applyServerPatient = (sp, prev) => ({
-      ...(prev || {}),
-      code: String(sp.patient_code || sp.code || '').toUpperCase(),
-      facility: sp.facility_id || prev?.facility || '',
-      ...(sp.pii && typeof sp.pii === 'object' ? sp.pii : {}),
-      maskedName: maskName(sp.pii?.name || prev?.name || prev?.maskedName || ''),
-      updatedAt: sp.updated_at || prev?.updatedAt || new Date().toISOString(),
-      createdAt: sp.created_at || prev?.createdAt || sp.updated_at || new Date().toISOString(),
-      lastUsedAt: prev?.lastUsedAt || sp.updated_at || new Date().toISOString(),
-      piiStored: true, syncState: 'synced',
-    });
+    const applyServerPatient = serverPatientToCache;
     const performSync = async (st) => {
       let patientNote = '';
       // 1) Flush offline patient registrations BEFORE custody events. The
@@ -201,7 +345,7 @@ export function StoreProvider({ children }) {
       }
       const out = D.syncNow(st);
       setState(out.state);
-      setMsg({ kind: 'ok', text: `${patientNote}${out.synced} pending event(s) synced locally (demo mode — backend unreachable)${out.duplicatesRemoved ? `, ${out.duplicatesRemoved} duplicate event(s) dropped by hash` : ''}. Order is hash-chain order, not arrival time.` });
+      setMsg({ kind: 'ok', text: `${patientNote}${out.synced} pending event(s) synced locally (offline mode — backend unreachable)${out.duplicatesRemoved ? `, ${out.duplicatesRemoved} duplicate event(s) dropped by hash` : ''}. Order is hash-chain order, not arrival time.` });
     };
     return {
       state, msg, setMsg, otpSession, setOtpSession, auth, pendingAuth, patients, pendingPatients, MAX_CACHED_PATIENTS,
@@ -210,7 +354,7 @@ export function StoreProvider({ children }) {
       createPatient: async (input = {}) => {
         const {
           name, age, dob, sex, phone, familyOrAshaPhone, village,
-          bloodGroup = 'Unknown', abhaId, consent = false,
+          bloodGroup = 'Unknown', abhaId, preferredLanguage, noticePreference, guardianName, consent = false,
         } = input;
         const cleanName = String(name || '').trim().replace(/\s+/g, ' ');
         if (cleanName.length < 2 || cleanName.length > 100) {
@@ -229,6 +373,9 @@ export function StoreProvider({ children }) {
           ...(String(village || '').trim() ? { village: String(village).trim() } : {}),
           bloodGroup: String(bloodGroup || 'Unknown').trim() || 'Unknown',
           ...(String(abhaId || '').trim() ? { abhaId: String(abhaId).replace(/\s+/g, '') } : {}),
+          ...(String(preferredLanguage || '').trim() ? { preferredLanguage: String(preferredLanguage).trim() } : {}),
+          ...(String(noticePreference || '').trim() ? { noticePreference: String(noticePreference).trim() } : {}),
+          ...(String(guardianName || '').trim() ? { guardianName: String(guardianName).trim() } : {}),
           consent: Boolean(consent),
         };
         const code = D.generateCrockfordPid(
@@ -257,7 +404,10 @@ export function StoreProvider({ children }) {
           code, name: cleanName, maskedName: maskName(cleanName),
           age: pii.age, dob: pii.dob, sex: pii.sex, phone: pii.phone,
           familyOrAshaPhone: pii.familyOrAshaPhone, village: pii.village,
-          bloodGroup: pii.bloodGroup, abhaId: pii.abhaId, consent: Boolean(consent),
+          bloodGroup: pii.bloodGroup, abhaId: pii.abhaId,
+          preferredLanguage: pii.preferredLanguage, noticePreference: pii.noticePreference,
+          guardianName: pii.guardianName,
+          consent: Boolean(consent),
           facility, createdAt: now, updatedAt: serverUpdatedAt || now, lastUsedAt: now,
           piiStored: stored, syncState: stored ? 'synced' : 'pending',
         };
@@ -272,6 +422,45 @@ export function StoreProvider({ children }) {
         return rec;
       },
       findDuplicate: (fields) => D.findSoftDuplicate(patients, fields),
+      bootstrapInstance: async (payload = {}) => {
+        try {
+          const resp = await fetch('/api/system/bootstrap', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            signal: patientFetchSignal(), body: JSON.stringify(payload),
+          });
+          const body = await resp.json().catch(() => null);
+          if (!resp.ok) {
+            return { ok: false, status: resp.status, error: body?.error || `Bootstrap failed (HTTP ${resp.status})` };
+          }
+          applyAuth(authPayload(body));
+          setMsg({ kind: 'ok', text: `Instance initialised for ${body.user.email} · DISTRICT_ADMIN @ ${body.user.facility_id}.` });
+          return { ok: true, status: resp.status, body };
+        } catch {
+          return { ok: false, status: 0, error: 'Bootstrap needs a reachable API server. Check the connection and try again.' };
+        }
+      },
+      registerFacility: async (payload = {}) => {
+        try {
+          const resp = await fetch('/api/facilities/register', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            signal: patientFetchSignal(), body: JSON.stringify(payload),
+          });
+          const body = await resp.json().catch(() => null);
+          if (!resp.ok) {
+            return { ok: false, status: resp.status, error: body?.error || 'Registration failed' };
+          }
+          let auth = null;
+          if (resp.status === 201 && body?.token) {
+            auth = authPayload(body);
+            setMsg({ kind: 'ok', text: `Facility approved · ${body.user.role} @ ${body.user.facility_id}.` });
+          } else if (body?.request_id) {
+            setMsg({ kind: 'info', text: `Registration submitted (${body.request_id}) — awaiting District Admin approval.` });
+          }
+          return { ok: true, status: resp.status, body, auth };
+        } catch {
+          return { ok: false, status: 0, error: 'Facility registration needs a reachable API server. Check the connection and try again.' };
+        }
+      },
       demoLogin: async (feRole) => {
         const acct = DEMO_LOGIN[feRole];
         const device_id = `demo-device-${feRole}`;
@@ -285,8 +474,11 @@ export function StoreProvider({ children }) {
           setAuth({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, offline: false });
           setMsg({ kind: 'ok', text: `Signed in (server-verified): ${body.user.email} · ${body.user.role} @ ${body.user.facility_id} · device ${body.device.device_id}` });
         } catch {
-          setAuth({ user: { user_id: acct.user_id, email: acct.email, role: SERVER_ROLE[feRole], facility_id: acct.facility_id, district_id: 'Chhattisgarh' },
-            token: null, deviceId: device_id, secretHex: sha256Hex(`${acct.email}|${device_id}|offline-demo`), offline: true });
+          setAuth({ user: {
+            user_id: acct.user_id, name: acct.name || null, email: acct.email, phone: acct.phone || null,
+            role: SERVER_ROLE[feRole], facility_id: acct.facility_id,
+            district_id: 'Chhattisgarh', facility_code: acct.facility_code || null,
+          }, token: null, deviceId: device_id, secretHex: sha256Hex(`${acct.email}|${device_id}|offline-demo`), offline: true });
           setMsg({ kind: 'info', text: `API server unreachable — offline demo session for ${acct.email} (local fallback; run 'npm run server' for real JWT + provisioning).` });
         }
         setState(s => ({ ...s, role: feRole }));
@@ -378,7 +570,13 @@ export function StoreProvider({ children }) {
       acceptOtp: (id, otp) => run(() => D.acceptHandoff(state, id, otp, actor, role),
         '2-party handoff verified in the ledger. Custody transferred.'),
       recordTemp: (id, temp) => run(() => D.recordTemp(state, id, temp, actor, role),
-        out => { const s = out.specimens.find(x => x.id === id); return s.excursion && !D.inTempRange(Number(temp)) ? `EXCURSION: ${temp}°C is outside 2–8°C. Specimen flagged — it can never be authorised from this state.` : `Temperature ${temp}°C recorded in the custody chain.`; }),
+        out => {
+          const s = out.specimens.find(x => x.id === id);
+          const w = D.tempWindowFor(s.testType);
+          const frozen = w.maxC < 0;
+          const bad = Number(temp) < w.minC || Number(temp) > w.maxC || (!frozen && w.doNotRefrigerate && Number(temp) <= 8);
+          return bad ? `EXCURSION: ${temp}°C is outside ${w.minC}–${w.maxC}°C for ${s.testType}. Specimen flagged — human review required.` : `Temperature ${temp}°C recorded within the ${w.minC}–${w.maxC}°C window.`;
+        }),
       enterResult: (id, text) => { const out = run(() => D.enterResult(state, id, text, actor, role),
         'Result locked. It is now edit-proof (hash-chained); only the Authorising Pathologist can release it.');
         if (auth?.token && state.online && out) void performSync(out.specimens ? out : out.state); return out; },
@@ -400,7 +598,10 @@ export function StoreProvider({ children }) {
       tamper: () => run(() => D.simulateTamper(state),
         'A past RESULT_LOCKED event was silently edited (auditor simulation). Run “Verify chain” — it must now FAIL at that sequence number.'),
       qcAccept: (id) => run(() => D.qcAccept(state, id, actor, role), 'QC accepted — specimen released to testing. Result entry is now unlocked for the Lab Technician.'),
-      qcReject: (id, reason) => run(() => D.qcReject(state, id, reason, actor, role), `Specimen REJECTED at QC (${reason}). It is now structurally impossible to test, authorise or release it — the Supervising Clinician can order recollection.`),
+      qcReject: (id, reason, bmwBagRef) => run(() => D.qcReject(state, id, reason, actor, role, bmwBagRef), out => {
+        const s = out.specimens.find(x => x.id === id);
+        return `Specimen REJECTED at QC (${s.qc?.code ? `${s.qc.code}: ` : ''}${s.qc?.reason || reason})${s.qc?.bmwBagRef ? ` · BMW ${s.qc.bmwBagRef}` : ''}. Terminal — recollection is required.`;
+      }),
       reportDelay: (id, data) => run(() => D.reportDelay(state, id, data, actor, role), 'Delay/breach reported to the chain. Note: location is context only — custody still relies on the next TOTP handoff.'),
       confirmPreSeal: (id, volume) => run(() => D.confirmPreSeal(state, id, volume, actor, role), 'Pre-seal check confirmed for the recollected specimen — it can now be handed off.'),
       orderRecollection: (id) => run(() => D.orderRecollection(state, id, actor, role), out => `Recollection ordered. New tube ${out.specimen.id} created (linked to ${out.supersededId}); the PHC collector must confirm its pre-seal volume/cold-pack check before dispatch.`),

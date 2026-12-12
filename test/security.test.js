@@ -11,11 +11,13 @@ import {
   verifySmsWebhook, signSmsWebhook, DEV_SMS_WEBHOOK_SECRET, DEV_CORS_ORIGINS,
 } from '../server/security.js';
 import { hexToBytes } from '../src/lib/sha256.js';
+import { ensureTestDb, testDbUrl } from './_db.js';
 
-const URL_DB = process.env.DATABASE_URL || 'postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu';
+let URL_DB = testDbUrl();
 let pool, dbOk = false, base, server;
 
 before(async () => {
+  try { URL_DB = await ensureTestDb(); } catch (e) { console.log(`# test DB unavailable: ${e.message}`); }
   pool = createPool(URL_DB);
   try { await pool.query('SELECT 1'); dbOk = true; } catch (e) { console.log(`# security tests SKIPPED: ${e.message}`); }
   if (!dbOk) return;
