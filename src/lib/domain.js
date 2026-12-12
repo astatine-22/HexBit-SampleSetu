@@ -381,12 +381,14 @@ function canonical(ev) {
 export function hashEvent(ev) { return sha256Hex(canonical(ev)); }
 
 // Append one hash-chained ledger event. payload must be a stable string.
-export function appendEvent(state, { specimenId, type, actor, role, ts, payload, otpHash = null }) {
+export function appendEvent(state, { specimenId, type, actor, role, ts, payload, otpHash = null, meta = null }) {
   const prev = state.ledger.length ? state.ledger[state.ledger.length - 1].hash : GENESIS;
+  const payloadText = String(payload ?? '');
   const ev = {
     seq: state.ledger.length + 1, specimenId, type, actor, role,
-    ts: ts ?? new Date().toISOString(), payload: String(payload ?? ''), prevHash: prev, otpHash,
-    sync: state.online ? 'synced' : 'pending',
+    ts: ts ?? new Date().toISOString(), payload: payloadText, prevHash: prev, otpHash,
+    sync: 'pending',
+    ...(meta ? { payload_json: { text: payloadText, ...meta } } : {}),
   };
   ev.hash = hashEvent(ev);
   state.ledger.push(ev);
@@ -484,6 +486,72 @@ export function collectSpecimen(stateIn, input, actor, role) {
   return createSpecimen(stateIn, input, actor, role);
 }
 
+/** Courier 2-factor physical verification: signed v:2 QR + matching BC tube barcode.
+ *  No OTP is required for this strict scan path; it replaces it for pickup/delivery. */
+export function completeCourierScanHandoff(stateIn, id, actor, role, packet, { mode = null } = {}) {
+  const state = clone(stateIn);
+  if (role !== 'courier') throw new Error('Courier scan confirmation requires the Courier role.');
+  const idUp = String(id || '').trim().toUpperCase();
+  const meta = packet?.payload && typeof packet.payload === 'object' ? packet.payload : (packet || {});
+  const qrVerified = packet?.qrVerified === true;
+  const checked = Array.isArray(packet?.checkedTubes) ? packet.checkedTubes.map(x => String(x).toUpperCase()) : [];
+  const missing = Array.isArray(packet?.missingTubes) ? packet.missingTubes.map(x => String(x).toUpperCase()) : [];
+  if (!qrVerified || !packet || !Array.isArray(packet.checkedTubes) || !checked.includes(idUp)) {
+    throw new Error(`Physical barcode match required: scan/enter tube ${idUp} and match it to the signed QR packet before confirming custody.`);
+  }
+  let s = state.specimens.find(x => String(x.id).toUpperCase() === idUp);
+  const targetMode = s
+    ? (s.status === 'COLLECTED' ? 'WITH_COURIER' : s.status === 'WITH_COURIER' ? 'RECEIVED' : null)
+    : (mode === 'RECEIVED' ? 'RECEIVED' : 'WITH_COURIER');
+  if (!targetMode) throw new Error(`${idUp} is ${s.status} — no courier scan transition is available.`);
+  if (targetMode === 'RECEIVED' && missing.length) {
+    throw new Error('All packet tubes must be matched before marking Received at Lab. Report missing tubes separately.');
+  }
+  const pkg = meta.pkg || packet?.pkg || idUp;
+  const toLab = meta.to || packet?.toLab || s?.assignedLab || 'District Lab';
+  const fromFacility = meta.from || packet?.fromFacility || s?.phc || 'PHC';
+  if (!s) {
+    s = {
+      id: idUp, patCode: '', testType: 'Laboratory study', phc: fromFacility,
+      assignedLab: toLab, collectedAt: new Date().toISOString(), collector: 'Remote PHC',
+      status: targetMode, sealIntact: true, holder: actor, courier: null, receivedBy: null,
+      volumeMl: null, coldPackOk: true, preSealConfirmed: true,
+      tempReadings: [], excursion: false, result: null, resultHash: null,
+      authorisedBy: null, authorisedAt: null, qc: null, dispatchedAt: null, receivedAt: null,
+      delays: [], recollectionOf: null, pendingOtpHash: null, pendingOtpCounter: null, handoffStage: 0,
+      packet: { pkg, dispatchTs: meta.dt || null, receivedAt: null, checkedTubes: checked },
+    };
+    state.specimens.unshift(s);
+  }
+  const ts = new Date().toISOString();
+  const matched = (Array.isArray(meta.ids) && meta.ids.length ? meta.ids.map(x => String(x).toUpperCase()) : checked)
+    .filter(x => checked.includes(x));
+  const metaPayload = {
+    qr_verified: true, barcode_verified: true, pkg,
+    matched_tubes: matched.length ? matched : checked,
+    from: fromFacility, to: toLab,
+    ...(missing.length ? { missing_tubes: missing } : {}),
+  };
+  s.pendingOtpHash = null; s.pendingOtpCounter = null; s.handoffStage = 0;
+  s.assignedLab = toLab; s.phc = fromFacility; s.preSealConfirmed = true;
+  if (targetMode === 'WITH_COURIER') {
+    s.status = 'WITH_COURIER'; s.courier = actor; s.holder = actor;
+    s.dispatchedAt = s.dispatchedAt || ts;
+    appendEvent(state, {
+      specimenId: idUp, type: 'HANDOFF_TO_COURIER', actor, role, ts, meta: metaPayload,
+      payload: `2-factor scan handoff verified (QR + BC barcode) · dispatched, now with ${actor} · → ${toLab} · packet ${pkg} · tubes ${metaPayload.matched_tubes.join(',')}`,
+    });
+  } else {
+    s.status = 'RECEIVED'; s.receivedBy = actor; s.holder = actor; s.receivedAt = ts;
+    s.packet = { pkg, dispatchTs: meta.dt || null, receivedAt: ts, checkedTubes: checked };
+    appendEvent(state, {
+      specimenId: idUp, type: 'RECEIVED_AT_LAB', actor, role, ts, meta: metaPayload,
+      payload: `Lab receipt verified by 2-factor scan (QR + BC barcode) · received by ${actor} at ${toLab} · packet ${pkg} · tubes ${metaPayload.matched_tubes.join(',')}`,
+    });
+  }
+  return state;
+}
+
 /* ---------- 2-party offline OTP handoff ---------- */
 export function generateOtp(stateIn, id, actor, role) {
   const state = clone(stateIn);
@@ -520,7 +588,11 @@ export function verifyTotp(specimenId, stage, codeInput, timeMs = Date.now()) {
 export function acceptHandoff(stateIn, id, otpInput, actor, role, packet = null) {
   const state = clone(stateIn);
   const s = getSpecimen(state, id);
-  const stage = s.handoffStage;
+  // Cross-device pulls may not carry the sender's transient handoffStage.
+  // Infer the stage from the projected status + receiving role.
+  let stage = s.handoffStage;
+  if (!stage && s.status === 'COLLECTED' && role === 'courier') stage = 1;
+  if (!stage && s.status === 'WITH_COURIER' && role === 'labtech') stage = 2;
   if (!stage) throw new Error('No handoff is awaiting acceptance for this specimen.');
   if (stage === 1) requireRole(role, ['courier'], 'Accepting a specimen from the PHC');
   else requireRole(role, ['labtech'], 'Receiving a specimen at the lab');
@@ -848,6 +920,8 @@ export function seedState() {
   o = generateOtp(st, d, ROLES.collector.actor, 'collector'); st = o.state;
   st = acceptHandoff(st, d, o.otp, ROLES.courier.actor, 'courier');
   st = recordTemp(st, d, 11.3, ROLES.courier.actor, 'courier'); // box left in sun
+  // Seed fixtures are historical demo data, not pending device work.
+  st.ledger = st.ledger.map(ev => ({ ...ev, sync: 'synced' }));
   return st;
 }
 

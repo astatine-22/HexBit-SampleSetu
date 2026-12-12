@@ -50,7 +50,7 @@ try {
   const errors = [];
   page.on('console', m => {
     if (m.type() !== 'error') return;
-    if (/\/api\/(auth\/(login|me)|specimens)/.test(m.location()?.url || '')) return;
+    if (/\/api\/(auth\/(login|me)|specimens|patients|sync\/events|ledger\/head|events\/stream)/.test(m.location()?.url || '')) return;
     errors.push(`console: ${m.text()} @ ${m.location()?.url || ''}`);
   });
   page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
@@ -69,6 +69,9 @@ try {
   }));
   await page.route('**/api/specimens**', route => route.fulfill({
     status: 200, contentType: 'application/json', body: JSON.stringify({ specimens: [] }),
+  }));
+  await page.route('**/api/specimens/*/scan-verify', route => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, match: true }),
   }));
 
   await page.goto(BASE, { waitUntil: 'networkidle' });
@@ -128,6 +131,28 @@ try {
     deliveries.includes('In My Bag') && deliveries.includes('Ready for Pickup')
     && !deliveries.includes('Sputum AFB') && !deliveries.includes('PAT-'));
   check('courier: handling badge is plain English', /Keep in Cold Box|DO NOT put on ice|Frozen|Dry/.test(deliveries));
+
+  // Strict 2-factor gates: only after all BC barcodes matched can custody move.
+  await page.locator('[data-testid="courier-tab-scan"]').click();
+  await page.locator('[data-testid="courier-packet-summary"]').waitFor({ timeout: 5000 });
+  check('courier: pickup action enabled only after all barcodes matched',
+    await page.locator('[data-testid="courier-confirm-pickup"]').isEnabled()
+    && await page.locator('[data-testid="courier-confirm-pickup"]').innerText().then(t => t.includes('Barcode Matched')));
+  await page.locator('[data-testid="courier-confirm-pickup"]').click();
+  await page.waitForTimeout(300);
+  const afterPickup = await page.evaluate(() => {
+    const s = JSON.parse(localStorage.getItem('sample_setu.v2') || '{}');
+    return Object.fromEntries((s.specimens || []).filter(x => ['BC-00409', 'BC-00410'].includes(x.id)).map(x => [x.id, x.status]));
+  });
+  check('courier: Confirm Pickup moves matched tube to WITH_COURIER', afterPickup['BC-00410'] === 'WITH_COURIER', JSON.stringify(afterPickup));
+  await page.locator('[data-testid="courier-mark-received"]').waitFor({ timeout: 5000 });
+  await page.locator('[data-testid="courier-mark-received"]').click();
+  await page.waitForTimeout(500);
+  const afterReceive = await page.evaluate(() => {
+    const s = JSON.parse(localStorage.getItem('sample_setu.v2') || '{}');
+    return Object.fromEntries((s.specimens || []).filter(x => ['BC-00409', 'BC-00410'].includes(x.id)).map(x => [x.id, x.status]));
+  });
+  check('courier: Mark Received moves every matched tube to RECEIVED', afterReceive['BC-00409'] === 'RECEIVED' && afterReceive['BC-00410'] === 'RECEIVED', JSON.stringify(afterReceive));
 
   const ov = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth }));
   check('courier: no mobile overflow (scrollWidth <= 390)', ov.sw <= 391, `scrollWidth=${ov.sw}`);

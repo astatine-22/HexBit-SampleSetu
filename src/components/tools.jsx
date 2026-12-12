@@ -42,7 +42,7 @@ export function playScanFeedback(ok = true) {
   } catch { /* audio/vibration is best-effort only */ }
 }
 
-export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey = null, myFacility = null, myRole = null, expectedSpecimenId = null }) {
+export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey = null, myFacility = null, myRole = null, expectedSpecimenId = null, labReceipt = false }) {
   const [paste, setPaste] = useState('');
   const [error, setError] = useState('');
   const [camError, setCamError] = useState('');
@@ -82,10 +82,17 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
       return;
     }
     const a = assessDispatchScan(text, { myFacility, myRole, expectedStage, scannedTubeId: expectedSpecimenId, signKey });
+    if (!a.ok && labReceipt && a.verdict === 'wrong-stage') {
+      const relaxed = assessDispatchScan(text, { myFacility, myRole, expectedStage: null, scannedTubeId: expectedSpecimenId, signKey });
+      if (relaxed.ok && relaxed.payload?.v === 2) return finishAssessment(text, relaxed);
+    }
+    return finishAssessment(text, a);
+  };
+  const finishAssessment = (text, a) => {
     if (!a.ok) { setError(a.reason); playScanFeedback(false); return; }
     if (a.payload?.v === 2) {
       if (packetRef.current?.payload?.pkg === a.payload.pkg) return;
-      const pre = expectedSpecimenId && a.payload.ids.includes(String(expectedSpecimenId).toUpperCase())
+      const pre = myRole !== 'COURIER' && expectedSpecimenId && a.payload.ids.includes(String(expectedSpecimenId).toUpperCase())
         ? [String(expectedSpecimenId).toUpperCase()] : [];
       setPacketSafe(a); setPacketText(text); setTubeScan(expectedSpecimenId || '');
       setCheckedTubesSafe(pre); setMissingAck(false); setShowMissingConfirm(false); setError('');
@@ -131,7 +138,7 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
     const effectiveMissing = ids.filter(id => !effectiveChecked.includes(id));
     const effectiveAll = effectiveMissing.length === 0;
     const a = assessDispatchScan(packetText, {
-      myFacility, myRole, expectedStage,
+      myFacility, myRole, expectedStage: labReceipt && packet.payload?.v === 2 ? null : expectedStage,
       scannedTubeId: effectiveAll ? ids[0] : (effectiveChecked[0] || null),
       signKey,
     });
@@ -152,6 +159,7 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
       elapsedHours: packet.elapsedHours,
       checkedTubes: effectiveChecked,
       missingTubes: effectiveMissing,
+      qrVerified: true,
     });
     onClose();
   };
@@ -177,6 +185,66 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
     }
   };
 
+  const startWebCam = async () => {
+    setCamError(''); setError('');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      streamRef.current = stream;
+      const video = videoRef.current;
+      if (!video) throw new Error('video element missing');
+      video.srcObject = stream;
+      await video.play();
+      setCamOn(true);
+      try {
+        const track = stream.getVideoTracks?.()[0];
+        setTorchSupported(Boolean(track?.getCapabilities?.().torch));
+      } catch { setTorchSupported(false); }
+      const hasDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
+      let detector = null;
+      if (hasDetector) { try { detector = new window.BarcodeDetector({ formats: ['qr_code', 'code_128'] }); } catch { detector = null; } }
+      let jsQrFn = null;
+      if (!detector) {
+        try { ({ default: jsQrFn } = await import('jsqr')); } catch { jsQrFn = null; }
+        if (packetRef.current) {
+          setError('Browser webcam reads QR only — type or USB-scan the printed BC-… barcode below');
+          setTimeout(() => { try { document.querySelector('[data-testid="packet-tube-input"]')?.focus(); } catch {} }, 60);
+        }
+      }
+      const canvas = document.createElement('canvas');
+      timerRef.current = setInterval(async () => {
+        if (!video || video.videoWidth === 0) return;
+        try {
+          if (detector) {
+            const codes = await detector.detect(video);
+            if (codes?.length) {
+              const active = packetRef.current;
+              const rawOf = c => String(c?.rawValue || '');
+              const hit = active
+                ? codes.find(c => /^BC-/i.test(rawOf(c)))
+                : codes.find(c => /qr/i.test(String(c?.format || '')) && !/^BC-/i.test(rawOf(c)))
+                  || codes.find(c => !/^BC-/i.test(rawOf(c)));
+              if (hit && rawOf(hit)) {
+                if (active) recordTube(rawOf(hit));
+                else assess(rawOf(hit));
+              }
+            }
+          } else if (jsQrFn) {
+            const scale = Math.min(1, 720 / video.videoWidth);
+            canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+            canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+            const g = canvas.getContext('2d', { willReadFrequently: true });
+            g.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const img = g.getImageData(0, 0, canvas.width, canvas.height);
+            const hit = jsQrFn(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+            if (hit?.data) assess(hit.data);
+          }
+        } catch { /* transient frame errors ignored */ }
+      }, 250);
+    } catch (e) {
+      setCamError(`Camera unavailable (${e?.name || 'error'}). Paste the decoded payload below instead — verification is identical and fully offline.`);
+    }
+  };
+
   const startNativeScan = async () => {
     setCamError(''); setError('');
     const tubeMode = Boolean(packetRef.current);
@@ -186,8 +254,15 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
         setCamError('Camera permission denied. Enable camera access in Android settings, or paste the payload below.');
         return;
       }
-      // QR first, tube Code-128 only after a dispatch packet is open. This
-      // prevents MLKit from picking a printed tube barcode instead of the QR.
+      try {
+        if (typeof BarcodeScanner.isGoogleBarcodeScannerModuleAvailable === 'function') {
+          const availability = await BarcodeScanner.isGoogleBarcodeScannerModuleAvailable();
+          const available = availability?.available ?? availability;
+          if (available === false && typeof BarcodeScanner.installGoogleBarcodeScannerModule === 'function') {
+            try { await BarcodeScanner.installGoogleBarcodeScannerModule(); } catch { /* offline */ }
+          }
+        }
+      } catch { /* continue to scan */ }
       const { barcodes } = await BarcodeScanner.scan({
         formats: tubeMode ? [BarcodeFormat.Code128] : [BarcodeFormat.QrCode],
       });
@@ -204,61 +279,15 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
       if (tubeMode) recordTube(raw);
       else assess(raw);
     } catch (e) {
-      setCamError(`Native scanner unavailable (${e?.message || e?.name || 'error'}). Paste the decoded payload below.`);
+      if (/cancel/i.test(`${e?.message || ''} ${e?.name || ''}`)) return;
+      setCamError('Native scanner unavailable — switching to browser camera…');
+      await startWebCam();
     }
   };
 
   const startCam = async () => {
     if (Capacitor.isNativePlatform()) { await startNativeScan(); return; }
-    setCamError(''); setError('');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
-      streamRef.current = stream;
-      const video = videoRef.current;
-      if (!video) throw new Error('video element missing');
-      video.srcObject = stream;
-      await video.play();
-      setCamOn(true);
-      try {
-        const track = stream.getVideoTracks?.()[0];
-        setTorchSupported(Boolean(track?.getCapabilities?.().torch));
-      } catch { setTorchSupported(false); }
-      const canvas = document.createElement('canvas');
-      const hasDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
-      let detector = null;
-      if (hasDetector) { try { detector = new window.BarcodeDetector({ formats: ['qr_code', 'code_128'] }); } catch { detector = null; } }
-      timerRef.current = setInterval(async () => {
-        if (!video || video.videoWidth === 0) return;
-        try {
-          if (detector) {
-            const codes = await detector.detect(video);
-            if (codes?.length) {
-              const active = packetRef.current;
-              const rawOf = c => String(c?.rawValue || '');
-              // QR first; 1D tube barcodes are only accepted once a packet is open.
-              const hit = active
-                ? codes.find(c => /^BC-/i.test(rawOf(c)))
-                : codes.find(c => /qr/i.test(String(c?.format || '')) && !/^BC-/i.test(rawOf(c)))
-                  || codes.find(c => !/^BC-/i.test(rawOf(c)));
-              if (hit && rawOf(hit)) {
-                if (active) recordTube(rawOf(hit));
-                else assess(rawOf(hit));
-              }
-            }
-          } else {
-            canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-            const g = canvas.getContext('2d', { willReadFrequently: true });
-            g.drawImage(video, 0, 0);
-            const img = g.getImageData(0, 0, canvas.width, canvas.height);
-            const { default: jsQR } = await import('jsqr');
-            const hit = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
-            if (hit?.data) assess(hit.data);
-          }
-        } catch { /* transient frame errors ignored */ }
-      }, 250);
-    } catch (e) {
-      setCamError(`Camera unavailable (${e?.name || 'error'}). Paste the decoded payload below instead — verification is identical and fully offline.`);
-    }
+    await startWebCam();
   };
 
   const verifyPaste = () => {
@@ -334,6 +363,11 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
               ) : (
                 <span className="status AUTHORISED" style={{ padding: '5px 10px' }} data-testid="packet-destination-pill">→ Deliver to: {packet.payload.to}</span>
               )}
+            </div>
+            <div className="packet-steps" data-testid="packet-steps" style={{display:'flex',gap:6,flexWrap:'wrap',alignItems:'center',marginTop:8,fontSize:11.5,fontWeight:700}}>
+              <span className="status AUTHORISED" style={{padding:'3px 8px'}}>Step 1 ✓ QR Verified</span>
+              <span className="muted">→</span>
+              <span className={`status ${allMatched ? 'AUTHORISED' : 'COLLECTED'}`} style={{padding:'3px 8px'}}>Step 2 Match Tube Barcode (BC-…)</span>
             </div>
             <div className="small" style={{ marginTop: 8, lineHeight: 1.6 }}>
               <div><strong>Dispatcher:</strong> {packet.payload.dsp} <span className="muted">({packet.payload.from})</span></div>

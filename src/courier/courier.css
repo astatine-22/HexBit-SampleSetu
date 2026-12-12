@@ -186,3 +186,9 @@
   .courier-app .modal-backdrop { padding-left: 8px; padding-right: 8px; }
   .courier-app .modal-card { padding: 13px; }
 }
+
+/* Courier strict 2-factor scan actions */
+.courier-scan-actions{display:grid;gap:8px;margin-top:4px}
+.courier-scan-actions .courier-btn:disabled{opacity:.55;cursor:not-allowed}
+.courier-otp-fallback{margin-top:10px;border-top:1px solid #e2e8f0;padding-top:8px}
+.courier-otp-fallback>summary{cursor:pointer;font-size:12.5px;font-weight:800;color:#0f766e;padding:3px 0}

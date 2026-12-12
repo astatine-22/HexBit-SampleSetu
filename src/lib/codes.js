@@ -92,8 +92,9 @@ export function verifyQrPayload(payload, signKey = null) {
   try {
     const o = JSON.parse(payload);
     if (o.v !== 1 || !o.id || !o.sig) return { ok: false, reason: 'missing/invalid fields' };
-    const expect = qrSign(qrCanonical({ id: o.id, stage: o.st, counter: o.ctr, prevHash: o.prev, patCode: o.pat }), signKey);
-    return expect === o.sig
+    const canonical = qrCanonical({ id: o.id, stage: o.st, counter: o.ctr, prevHash: o.prev, patCode: o.pat });
+    const matches = key => qrSign(canonical, key) === o.sig;
+    return (matches(signKey) || (signKey && matches(null)))
       ? { ok: true, payload: o }
       : { ok: false, reason: 'signature mismatch — payload was not issued by a sample_setu device' };
   } catch { return { ok: false, reason: 'not a sample_setu QR payload' }; }

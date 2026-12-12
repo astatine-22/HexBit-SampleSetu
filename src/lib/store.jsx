@@ -27,6 +27,7 @@ function loadAuth() {
 }
 const PATIENTS_KEY = 'sample_setu.patients.v1';
 const PATIENT_QUEUE_KEY = 'sample_setu.patient_queue.v1';
+const SEEDED_SPECIMEN_IDS = new Set(['BC-00408', 'BC-00409', 'BC-00410', 'BC-00411']);
 export const MAX_CACHED_PATIENTS = D.MAX_CACHED_PATIENTS;
 const LEGACY_PATIENT_SET = new Set(LEGACY_PATIENT_CODES.map(c => String(c).toUpperCase()));
 const REFERENCE_SEED_AT = '2026-12-01T00:00:00.000Z';
@@ -255,7 +256,15 @@ export function StoreProvider({ children }) {
         throw e;
       }
     };
+    // Fire-and-forget server sync for every online clinical action.
+    const runSynced = (fn, okText) => {
+      const out = run(fn, okText);
+      const next = out && Array.isArray(out.specimens) ? out : out?.state;
+      if (auth?.token && state.online && next) void performSync(next);
+      return out;
+    };
     const role = state.role, actor = D.ROLES[role].actor;
+    const demoMode = demoModeFromClient();
     const authPayload = (body) => ({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, routeKeyHex: body.route_key_hex || null, offline: false });
     const applyAuth = (a) => {
       setAuth(a);
@@ -318,31 +327,78 @@ export function StoreProvider({ children }) {
           }
         } catch { /* offline/403 → keep the bounded local cache */ }
       }
-      // 3) Flush the hash-chained custody ledger.
-      const pending = st.ledger.filter(e => e.sync === 'pending');
+      // 3) Flush the hash-chained custody ledger. Pending local events are
+      //    rebased onto the server's global chain head before sending, with one
+      //    automatic retry if a cross-device seq/link race slips through.
+      const pending = st.ledger.filter(e => e.sync === 'pending').sort((a, b) => a.seq - b.seq);
       if (st.online && pending.length) {
-        try {
-          const signedPending = pending.map(e => auth?.secretHex
-            ? { ...e, device_id: auth.deviceId, signature: signEventCanonical(e, auth.secretHex) } : e);
-          const resp = await fetch(apiUrl('/api/sync/events'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...(auth?.token ? { Authorization: `Bearer ${auth.token}` } : {}) },
-            body: JSON.stringify({ events: signedPending, totp_2fa_code: pendingTotpRef.current }),
+        const fetchHead = async () => {
+          try {
+            const r = await fetch(apiUrl('/api/ledger/head'), {
+              headers: { Authorization: `Bearer ${auth?.token || ''}` }, signal: patientFetchSignal(),
+            });
+            if (!r.ok) return null;
+            const b = await r.json().catch(() => null);
+            return Number.isInteger(b?.seq) && typeof b?.prev_hash === 'string'
+              ? { seq: b.seq, prevHash: b.prev_hash } : null;
+          } catch { return null; }
+        };
+        const rebase = (events, head) => {
+          let seq = head.seq + 1, prevHash = head.prevHash;
+          return [...events].sort((a, b) => a.seq - b.seq).map(ev => {
+            const next = { ...ev, seq, prevHash };
+            prevHash = D.hashEvent(next);
+            next.hash = prevHash;
+            seq++;
+            return next;
           });
-          pendingTotpRef.current = null;
-          const body = await resp.json().catch(() => null);
-          if (resp.ok && body) {
-            const hashes = new Set(pending.map(e => e.hash));
-            setState(s => ({ ...s, ledger: s.ledger.map(e => hashes.has(e.hash) ? { ...e, sync: 'synced' } : e) }));
-            setMsg({ kind: 'ok', text: `${patientNote}Server sync: ${body.inserted} event(s) inserted, ${body.duplicates} duplicate(s) already known${body.clockSkewFlags ? `, ${body.clockSkewFlags} clock-skew flag(s)` : ''}. Reconciled by hash-chain order.` });
-            return;
-          }
-          if (body?.rejected?.length) {
-            setMsg({ kind: 'err', text: `Server rejected sync: ${body.rejected.map(r => r.reason).join('; ')} — events kept pending locally.` });
-            return;
-          }
-          throw new Error('unexpected response');
-        } catch { /* backend unreachable → graceful local demo sync below */ }
+        };
+        let sendEvents = pending;
+        const head0 = await fetchHead();
+        if (head0 && (pending[0].seq !== head0.seq + 1 || pending[0].prevHash !== head0.prevHash)) {
+          sendEvents = rebase(pending, head0);
+        }
+        let resp = null, body = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const signedPending = sendEvents.map(e => auth?.secretHex
+              ? { ...e, device_id: auth.deviceId, signature: signEventCanonical(e, auth.secretHex) } : e);
+            resp = await fetch(apiUrl('/api/sync/events'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...(auth?.token ? { Authorization: `Bearer ${auth.token}` } : {}) },
+              body: JSON.stringify({ events: signedPending, totp_2fa_code: pendingTotpRef.current }),
+            });
+            pendingTotpRef.current = null;
+            body = await resp.json().catch(() => null);
+            if (resp.ok && body) break;
+            const reasons = (body?.rejected || []).map(r => r.reason).join('; ');
+            if (attempt === 0 && /seq gap|broken prev_hash|no predecessor/i.test(reasons)) {
+              const head = await fetchHead();
+              if (head) { sendEvents = rebase(pending, head); continue; }
+            }
+            break;
+          } catch { resp = null; body = null; break; }
+        }
+        if (resp?.ok && body) {
+          const rebasedByHash = new Map(pending.map((e, i) => [e.hash, sendEvents[i] || e]));
+          setState(s => ({
+            ...s,
+            ledger: s.ledger.map(e => {
+              const rebased = rebasedByHash.get(e.hash);
+              return rebased ? { ...rebased, sync: 'synced' } : e;
+            }),
+          }));
+          setMsg({ kind: 'ok', text: `${patientNote}Server sync: ${body.inserted} event(s) inserted, ${body.duplicates} duplicate(s) already known${body.clockSkewFlags ? `, ${body.clockSkewFlags} clock-skew flag(s)` : ''}. Reconciled by hash-chain order.` });
+          return;
+        }
+        if (body?.rejected?.length) {
+          setMsg({ kind: 'err', text: `Server rejected sync: ${body.rejected.map(r => r.reason).join('; ')} — events kept pending locally.` });
+          return;
+        }
+        if (auth?.token && st.online) {
+          setMsg({ kind: 'info', text: `${patientNote}Server unreachable — ${pending.length} pending event(s) kept for retry.` });
+          return;
+        }
       }
       const out = D.syncNow(st);
       setState(out.state);
@@ -558,7 +614,7 @@ export function StoreProvider({ children }) {
       setRole: r => setState(s => ({ ...s, role: r })),
       setOnline: v => { setState(s => ({ ...s, online: v })); setMsg({ kind: 'info', text: v ? 'You are ONLINE. Pending ledger events can now sync to the district server.' : 'You are OFFLINE (simulated disconnect). Collection, handoff and lab work continue locally; events queue as pending.' }); },
       resetDemo: () => { const s = D.seedState(); setState(s); setOtpSession(null); setMsg({ kind: 'ok', text: 'Demo data reset to the seeded chain (BC-00408…BC-00411).' }); },
-      collect: (input) => run(() => {
+      collect: (input) => runSynced(() => {
         const out = D.createSpecimen(state, input, actor, role);
         setOtpSession(null);
         return out;
@@ -568,9 +624,17 @@ export function StoreProvider({ children }) {
         setOtpSession({ specimenId: id, otp: out.otp });
         return out;
       }, out => `TOTP issued (valid ~60–90s incl. ±1 window for clock drift): ${out.otp}. Read it to the receiver verbally — no internet/SMS needed; their device recomputes the same HMAC code locally.`),
-      acceptOtp: (id, otp, packet = null) => run(() => D.acceptHandoff(state, id, otp, actor, role, packet),
+      acceptOtp: (id, otp, packet = null) => runSynced(() => D.acceptHandoff(state, id, otp, actor, role, packet),
         '2-party handoff verified in the ledger. Custody transferred.'),
-      recordTemp: (id, temp) => run(() => D.recordTemp(state, id, temp, actor, role),
+      confirmPacketReceipt: (id, packet, mode = null) => runSynced(
+        () => D.completeCourierScanHandoff(state, id, actor, role, packet, { mode }),
+        out => `2-factor scan verified for ${id} · ${out.specimens.find(s => s.id === id)?.status || 'updated'}.`),
+      confirmPacketReceiptMany: (ids, packet, mode = null) => runSynced(() => {
+        let st = state;
+        for (const id of ids) st = D.completeCourierScanHandoff(st, id, actor, role, packet, { mode });
+        return st;
+      }, out => `2-factor scan verified for ${ids.length} tube(s) · updated to ${mode === 'RECEIVED' ? 'RECEIVED' : 'WITH_COURIER'}.`),
+      recordTemp: (id, temp) => runSynced(() => D.recordTemp(state, id, temp, actor, role),
         out => {
           const s = out.specimens.find(x => x.id === id);
           const w = D.tempWindowFor(s.testType);
@@ -578,12 +642,10 @@ export function StoreProvider({ children }) {
           const bad = Number(temp) < w.minC || Number(temp) > w.maxC || (!frozen && w.doNotRefrigerate && Number(temp) <= 8);
           return bad ? `EXCURSION: ${temp}°C is outside ${w.minC}–${w.maxC}°C for ${s.testType}. Specimen flagged — human review required.` : `Temperature ${temp}°C recorded within the ${w.minC}–${w.maxC}°C window.`;
         }),
-      enterResult: (id, text) => { const out = run(() => D.enterResult(state, id, text, actor, role),
-        'Result locked. It is now edit-proof (hash-chained); only the Authorising Pathologist can release it.');
-        if (auth?.token && state.online && out) void performSync(out.specimens ? out : out.state); return out; },
-      authorise: (id, totpCode) => { pendingTotpRef.current = totpCode || null; const out = run(() => D.authorise(state, id, actor, role),
-        'Report authorised. The patient can now verify it with barcode + patient code — and only this authorised version.');
-        if (auth?.token && state.online && out) void performSync(out.specimens ? out : out.state); return out; },
+      enterResult: (id, text) => runSynced(() => D.enterResult(state, id, text, actor, role),
+        'Result locked. It is now edit-proof (hash-chained); only the Authorising Pathologist can release it.'),
+      authorise: (id, totpCode) => { pendingTotpRef.current = totpCode || null; return runSynced(() => D.authorise(state, id, actor, role),
+        'Report authorised. The patient can now verify it with barcode + patient code — and only this authorised version.'); },
       patientLookupRemote: async (specimenId, patientCode) => {
         try {
           const r = await fetch(apiUrl('/api/patient-lookup'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -593,11 +655,25 @@ export function StoreProvider({ children }) {
           return await r.json();
         } catch { return null; } // unreachable → caller falls back to D.patientLookup local gate
       },
-      quarantine: (id, reason) => run(() => D.quarantine(state, id, actor, role, reason),
+      quarantine: (id, reason) => runSynced(() => D.quarantine(state, id, actor, role, reason),
         'Specimen quarantined for recollection. The failure stays permanently in the ledger.'),
       sync: () => performSync(state),
-      /** Courier-only projection refresh. Never throws offline; unknown server
-       *  projections inherit any richer local fields already known. */
+      /** Server-side match check: QR metadata + physical tube ID vs DB projection. */
+      verifyCourierScan: async (id, packet) => {
+        if (!auth?.token) return null;
+        try {
+          const resp = await fetch(apiUrl(`/api/specimens/${encodeURIComponent(id)}/scan-verify`), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
+            signal: patientFetchSignal(),
+            body: JSON.stringify({ barcode: id, packet }),
+          });
+          const body = await resp.json().catch(() => null);
+          if (!body) return null;
+          return { ...body, ok: resp.ok && body.ok !== false };
+        } catch { return null; }
+      },
+      /** Hydrate real server projections + custody events. Never throws offline. */
       refreshSpecimens: async () => {
         if (!auth?.token) return { ok: false, reason: 'not signed in' };
         if (typeof navigator !== 'undefined' && navigator.onLine === false) return { ok: false, reason: 'offline' };
@@ -608,9 +684,20 @@ export function StoreProvider({ children }) {
           if (!resp.ok) return { ok: false, reason: `HTTP ${resp.status}` };
           const body = await resp.json().catch(() => null);
           if (!Array.isArray(body?.specimens)) return { ok: false, reason: 'unexpected response' };
+          const serverRows = body.specimens;
+          const serverLedger = serverRows.flatMap(r => Array.isArray(r.events) ? r.events : []).map(e => ({
+            seq: e.seq, specimenId: e.specimen_id, type: e.event_type,
+            actor: e.actor_id, role: e.role, ts: e.device_ts,
+            payload: e.payload_json?.text ?? e.payload ?? '',
+            prevHash: e.prev_hash, hash: e.event_hash,
+            otpHash: null, sync: 'synced',
+          }));
           setState(s => {
-            const byId = new Map(s.specimens.map(x => [x.id, x]));
-            for (const r of body.specimens) {
+            const dropSeeds = !demoMode && serverRows.length > 0;
+            const byId = new Map(s.specimens
+              .filter(x => !(dropSeeds && SEEDED_SPECIMEN_IDS.has(x.id)))
+              .map(x => [x.id, x]));
+            for (const r of serverRows) {
               if (!r?.specimen_id) continue;
               const prev = byId.get(r.specimen_id) || {};
               byId.set(r.specimen_id, {
@@ -618,39 +705,58 @@ export function StoreProvider({ children }) {
                 id: r.specimen_id,
                 status: r.status || prev.status || 'COLLECTED',
                 assignedLab: r.assigned_lab || prev.assignedLab || 'District Lab',
-                phc: prev.phc || 'PHC',
-                patCode: prev.patCode || '',
-                testType: prev.testType || 'Laboratory study',
-                collectedAt: prev.collectedAt || r.updated_at || new Date().toISOString(),
+                phc: r.phc || prev.phc || 'PHC',
+                patCode: r.pat_code || prev.patCode || '',
+                testType: r.test_type || prev.testType || 'Laboratory study',
+                collectedAt: r.collected_at || prev.collectedAt || r.updated_at || new Date().toISOString(),
                 dispatchedAt: r.dispatched_at || prev.dispatchedAt || null,
-                tempReadings: prev.tempReadings || [],
-                excursion: prev.excursion === true,
-                courier: prev.courier || null,
+                receivedAt: r.received_at || prev.receivedAt || null,
+                volumeMl: r.volume_ml ?? prev.volumeMl ?? null,
+                sealIntact: r.seal_intact ?? prev.sealIntact ?? true,
+                tempReadings: Array.isArray(r.temp_readings) ? r.temp_readings : (prev.tempReadings || []),
+                excursion: r.excursion === true || prev.excursion === true,
+                qc: r.qc || prev.qc || null,
+                result: r.result_text ?? prev.result ?? null,
+                resultHash: r.result_hash ?? prev.resultHash ?? null,
+                authorisedBy: r.authorised_by ?? prev.authorisedBy ?? null,
+                authorisedAt: r.authorised_at ?? prev.authorisedAt ?? null,
+                courier: r.courier ?? prev.courier ?? null,
+                recollectionOf: r.recollection_of ?? prev.recollectionOf ?? null,
                 holder: prev.holder || null,
                 pendingOtpHash: prev.pendingOtpHash || null,
                 pendingOtpCounter: prev.pendingOtpCounter || null,
                 handoffStage: prev.handoffStage || 0,
-                ...(r.recollection_of ? { recollectionOf: r.recollection_of } : {}),
+                preSealConfirmed: prev.preSealConfirmed ?? true,
+                lastEventHash: r.last_event_hash || prev.lastEventHash || null,
+                lastSeq: r.last_seq ?? prev.lastSeq ?? null,
               });
             }
-            return { ...s, specimens: [...byId.values()] };
+            const syncedByHash = new Map(
+              s.ledger.filter(e => e.sync !== 'pending')
+                .filter(e => !(dropSeeds && SEEDED_SPECIMEN_IDS.has(e.specimenId)))
+                .map(e => [e.hash, e]),
+            );
+            for (const ev of serverLedger) if (ev.hash) syncedByHash.set(ev.hash, ev);
+            const pending = s.ledger.filter(e => e.sync === 'pending');
+            const synced = [...syncedByHash.values()].sort((a, b) => a.seq - b.seq);
+            return { ...s, specimens: [...byId.values()], ledger: [...synced, ...pending] };
           });
-          return { ok: true, count: body.specimens.length };
+          return { ok: true, count: serverRows.length };
         } catch (e) {
           return { ok: false, reason: e?.message || 'offline' };
         }
       },
       tamper: () => run(() => D.simulateTamper(state),
         'A past RESULT_LOCKED event was silently edited (auditor simulation). Run “Verify chain” — it must now FAIL at that sequence number.'),
-      qcAccept: (id) => run(() => D.qcAccept(state, id, actor, role), 'QC accepted — specimen released to testing. Result entry is now unlocked for the Lab Technician.'),
-      qcReject: (id, reason, bmwBagRef) => run(() => D.qcReject(state, id, reason, actor, role, bmwBagRef), out => {
+      qcAccept: (id) => runSynced(() => D.qcAccept(state, id, actor, role), 'QC accepted — specimen released to testing. Result entry is now unlocked for the Lab Technician.'),
+      qcReject: (id, reason, bmwBagRef) => runSynced(() => D.qcReject(state, id, reason, actor, role, bmwBagRef), out => {
         const s = out.specimens.find(x => x.id === id);
         return `Specimen REJECTED at QC (${s.qc?.code ? `${s.qc.code}: ` : ''}${s.qc?.reason || reason})${s.qc?.bmwBagRef ? ` · BMW ${s.qc.bmwBagRef}` : ''}. Terminal — recollection is required.`;
       }),
       reportDelay: (id, data) => run(() => D.reportDelay(state, id, data, actor, role), 'Delay/breach reported to the chain. Note: location is context only — custody still relies on the next TOTP handoff.'),
-      confirmPreSeal: (id, volume) => run(() => D.confirmPreSeal(state, id, volume, actor, role), 'Pre-seal check confirmed for the recollected specimen — it can now be handed off.'),
-      orderRecollection: (id) => run(() => D.orderRecollection(state, id, actor, role), out => `Recollection ordered. New tube ${out.specimen.id} created (linked to ${out.supersededId}); the PHC collector must confirm its pre-seal volume/cold-pack check before dispatch.`),
-      reassign: (id, data) => run(() => D.reassign(state, id, data, actor, role), 'Reassignment recorded in the ledger (supervisor). The specimen stays in the pipeline under its new lab/courier.'),
+      confirmPreSeal: (id, volume) => runSynced(() => D.confirmPreSeal(state, id, volume, actor, role), 'Pre-seal check confirmed for the recollected specimen — it can now be handed off.'),
+      orderRecollection: (id) => runSynced(() => D.orderRecollection(state, id, actor, role), out => `Recollection ordered. New tube ${out.specimen.id} created (linked to ${out.supersededId}); the PHC collector must confirm its pre-seal volume/cold-pack check before dispatch.`),
+      reassign: (id, data) => runSynced(() => D.reassign(state, id, data, actor, role), 'Reassignment recorded in the ledger (supervisor). The specimen stays in the pipeline under its new lab/courier.'),
       reconcile: () => run(() => D.reconcile(state), out => out.removed ? `Reconciled: ${out.removed} duplicate event packet(s) dropped by hash; chain re-sequenced. No specimen data changed.` : 'No duplicates found — every event hash is unique.'),
       duplicatePacket: () => run(() => D.simulateDuplicate(state), 'A duplicate sync packet arrived (same event hash twice — e.g. courier and PHC both synced offline). Verify chain will fail until you Reconcile.'),
     };

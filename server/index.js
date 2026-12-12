@@ -130,6 +130,7 @@ const publicUser = u => ({
   actor_token: u.actor_token || null, hpr_id: u.hpr_id || null,
   languages_known: u.languages_known || null, sms_only: u.sms_only === true,
   device_channel: u.device_channel || null, allowed_signature_type: u.allowed_signature_type || null,
+  totp_enrolled: Boolean(u.totp_2fa_secret),
 });
 
 const facilityRoleFor = type => (type === 'PHC' ? 'PHC_STAFF' : type === 'LAB' ? 'LAB_TECH' : null);
@@ -222,6 +223,15 @@ export function createServer(pool, opts = {}) {
   const twoFa = opts.twoFaLockout || createTwoFaLockout({ now: nowFn });
   const env = opts.env || process.env;
   const routeKeyHex = routeVerificationKeyHex(env);
+  const sseClients = new Set();
+  const broadcastUpdate = (rows) => {
+    const payload = `event: update\ndata: ${JSON.stringify({ count: rows?.length || 0, at: new Date().toISOString() })}\n\n`;
+    for (const client of sseClients) { try { client.write(payload); } catch { sseClients.delete(client); } }
+  };
+  const afterCommitNotify = (c, rows) => {
+    broadcastUpdate(rows);
+    return notifyForEvents(c, rows);
+  };
 
   const clientIp = (req) => (String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket?.remoteAddress || 'unknown';
   const tooMany = (res, req, retryAfterSec, body) => sendJson(res, 429, body, req, { 'Retry-After': String(retryAfterSec) });
@@ -755,7 +765,7 @@ export function createServer(pool, opts = {}) {
         const client = await pool.connect();
         try {
           const auth = { user: { user_id: user.user_id, role: user.role, facility_id: user.facility_id }, totpSecretHex: user.totp_2fa_secret };
-          const { status, body } = await syncBatch(client, parsed.events, { auth, totpCode: parsed.totp_2fa_code ?? parsed.totpCode ?? null, afterCommit: (c, rows) => notifyForEvents(c, rows) });
+          const { status, body } = await syncBatch(client, parsed.events, { auth, totpCode: parsed.totp_2fa_code ?? parsed.totpCode ?? null, afterCommit: afterCommitNotify });
           sendJson(res, status, body);
         } finally { client.release(); }
         return;
@@ -906,7 +916,7 @@ export function createServer(pool, opts = {}) {
         const client = await pool.connect();
         try {
           const auth = { user: { user_id: user.user_id, role: user.role, facility_id: user.facility_id }, totpSecretHex: user.totp_2fa_secret };
-          const { status, body } = await syncBatch(client, wires, { auth, afterCommit: (c, rows) => notifyForEvents(c, rows) });
+          const { status, body } = await syncBatch(client, wires, { auth, afterCommit: afterCommitNotify });
           sendJson(res, status, { ...body, excursions, events: wires.map(w => w.event_hash) });
         } finally { client.release(); }
         return;
@@ -964,7 +974,7 @@ export function createServer(pool, opts = {}) {
         const client = await pool.connect();
         try {
           const auth = { user: { user_id: user.user_id, role: user.role, facility_id: user.facility_id }, totpSecretHex: user.totp_2fa_secret };
-          const { status, body } = await syncBatch(client, [wire], { auth, totpCode: b.totp_2fa_code ?? b.totpCode ?? null, afterCommit: (c, rows) => notifyForEvents(c, rows) });
+          const { status, body } = await syncBatch(client, [wire], { auth, totpCode: b.totp_2fa_code ?? b.totpCode ?? null, afterCommit: afterCommitNotify });
           if (status !== 200) {
             const errText = body.rejected?.map(r => r.reason).join('; ') || 'rejected';
             if (action === 'authorise' && /2fa/i.test(errText)) {
@@ -1111,16 +1121,135 @@ export function createServer(pool, opts = {}) {
         }
         const client = await pool.connect();
         try {
-          const { status, body } = await syncBatch(client, [wire], { auth, afterCommit: (c, rows) => notifyForEvents(c, rows) });
+          const { status, body } = await syncBatch(client, [wire], { auth, afterCommit: afterCommitNotify });
           if (status !== 200) { smsReply(status === 422 ? 409 : status, body.rejected?.map(r => r.reason).join('; ') || 'rejected'); return; }
           smsReply(200, `OK ${id} ${wire.event_type} recorded.`);
         } finally { client.release(); }
         return;
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/ledger/head') {
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        const head = (await pool.query('SELECT seq, event_hash FROM custody_events ORDER BY seq DESC LIMIT 1')).rows[0];
+        sendJson(res, 200, head
+          ? { seq: head.seq, prev_hash: head.event_hash }
+          : { seq: 0, prev_hash: GENESIS });
+        return;
+      }
+
+      // Server-Sent Events: authenticated live refresh signal after any sync commit.
+      if (req.method === 'GET' && url.pathname === '/api/events/stream') {
+        const token = String(url.searchParams.get('token') || '').trim();
+        const authHeader = req.headers.authorization || (token ? `Bearer ${token}` : '');
+        const user = await userFromRequest(pool, { headers: { authorization: authHeader } });
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+          ...HDRS,
+          ...corsHeadersFor(req),
+        });
+        res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, at: new Date().toISOString() })}\n\n`);
+        sseClients.add(res);
+        const ping = setInterval(() => { try { res.write('event: ping\ndata: {}\n\n'); } catch { /* closed */ } }, 25_000);
+        req.on('close', () => { clearInterval(ping); sseClients.delete(res); });
+        return;
+      }
+
+      const scanVerifyMatch = url.pathname.match(/^\/api\/specimens\/([^/]+)\/scan-verify$/);
+      if (req.method === 'POST' && scanVerifyMatch) {
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        if (!['COURIER', 'LAB_TECH', 'PATHOLOGIST', 'DISTRICT_ADMIN'].includes(user.role)) {
+          sendJson(res, 403, { error: 'scan verification is restricted to courier / lab roles' }); return;
+        }
+        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        const id = decodeURIComponent(scanVerifyMatch[1]).toUpperCase();
+        const barcode = String(b.barcode || b.tube || id).trim().toUpperCase();
+        if (barcode !== id) { sendJson(res, 409, { ok: false, match: false, code: 'barcode-mismatch', reason: `Tube barcode ${barcode} does not match ${id}.` }); return; }
+        const row = (await pool.query('SELECT * FROM specimens WHERE specimen_id=$1', [id])).rows[0];
+        if (!row) { sendJson(res, 404, { ok: false, match: false, code: 'not-found', reason: 'Tube not found on server.' }); return; }
+        const events = (await pool.query('SELECT event_type, payload_json FROM custody_events WHERE specimen_id=$1 ORDER BY seq ASC', [id])).rows;
+        const collected = events.find(e => e.event_type === 'COLLECTED');
+        const collectedText = collected?.payload_json?.text || '';
+        const phc = collectedText.split('·')[1]?.trim() || '';
+        const packet = b.packet?.payload && typeof b.packet.payload === 'object' ? b.packet.payload : (b.packet || {});
+        const ids = Array.isArray(packet.ids) ? packet.ids.map(x => String(x).toUpperCase()) : [];
+        if (ids.length && !ids.includes(id)) {
+          sendJson(res, 409, { ok: false, match: false, code: 'tube-not-in-packet', reason: `Tube ${id} is not listed in packet ${packet.pkg || '—'}.` }); return;
+        }
+        if (packet.to && row.assigned_lab && String(packet.to).toLowerCase() !== String(row.assigned_lab).toLowerCase()) {
+          sendJson(res, 409, { ok: false, match: false, code: 'wrong-destination', reason: `Packet destination ${packet.to} does not match assigned lab ${row.assigned_lab}.` }); return;
+        }
+        if (packet.from && phc && String(packet.from).toLowerCase() !== String(phc).toLowerCase()) {
+          sendJson(res, 409, { ok: false, match: false, code: 'wrong-origin', reason: `Packet origin ${packet.from} does not match PHC ${phc}.` }); return;
+        }
+        sendJson(res, 200, { ok: true, match: true, specimen_id: id, status: row.status, assigned_lab: row.assigned_lab || null, phc: phc || null, packet: packet.pkg || null });
+        return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/specimens') {
-        const { rows } = await pool.query('SELECT * FROM specimens ORDER BY specimen_id ASC');
-        sendJson(res, 200, { specimens: rows });
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        const rows = (await pool.query('SELECT * FROM specimens ORDER BY specimen_id ASC')).rows;
+        const eventRows = (await pool.query(
+          `SELECT event_hash, prev_hash, specimen_id, seq, event_type, actor_id, role, device_ts,
+                  payload_json, signature, clock_skew_flagged
+             FROM custody_events ORDER BY seq ASC`)).rows;
+        const eventsById = new Map();
+        for (const e of eventRows) {
+          if (!eventsById.has(e.specimen_id)) eventsById.set(e.specimen_id, []);
+          eventsById.get(e.specimen_id).push(e);
+        }
+        const derived = rows.map(row => {
+          const events = eventsById.get(row.specimen_id) || [];
+          const textOf = e => e?.payload_json?.text || '';
+          const collected = events.find(e => e.event_type === 'COLLECTED');
+          const handoff = events.find(e => e.event_type === 'HANDOFF_TO_COURIER');
+          const received = events.find(e => e.event_type === 'RECEIVED_AT_LAB');
+          const locked = [...events].reverse().find(e => e.event_type === 'RESULT_LOCKED');
+          const authorised = [...events].reverse().find(e => e.event_type === 'REPORT_AUTHORISED');
+          const qcAccept = events.find(e => e.event_type === 'QC_ACCEPTED');
+          const qcReject = events.find(e => e.event_type === 'QC_REJECTED');
+          const collectedText = textOf(collected);
+          const segments = collectedText.split('·').map(x => x.trim());
+          const volume = collectedText.match(/([\d.]+)\s*mL/);
+          const pat = collectedText.match(/patient\s+(PAT-[A-Z0-9-]+)/i);
+          const tempReadings = events
+            .filter(e => e.event_type === 'TEMP_OK' || e.event_type === 'TEMP_EXCURSION')
+            .map(e => ({ t: e.device_ts, temp: Number((textOf(e).match(/^(-?[\d.]+)°C/) || [])[1]), by: e.actor_id, note: 'server event' }))
+            .filter(x => Number.isFinite(x.temp));
+          const rejectReason = textOf(qcReject).match(/REJECTED at lab QC\s*[—-]\s*([^·]+)/)?.[1]?.trim() || null;
+          return {
+            ...row,
+            test_type: segments[0] || '',
+            phc: segments[1] || '',
+            pat_code: pat?.[1] || '',
+            volume_ml: volume ? Number(volume[1]) : null,
+            seal_intact: /seal broken/i.test(collectedText) ? false : /seal intact/i.test(collectedText) ? true : null,
+            collected_at: collected?.device_ts || row.updated_at,
+            received_at: received?.device_ts || null,
+            courier: handoff?.actor_id || null,
+            temp_readings: tempReadings,
+            excursion: events.some(e => e.event_type === 'TEMP_EXCURSION'),
+            qc: qcReject ? { result: 'REJECT', reason: rejectReason } : qcAccept ? { result: 'ACCEPT' } : null,
+            result_text: locked?.payload_json?.result ?? null,
+            result_hash: locked?.payload_json?.result_hash ?? null,
+            authorised_by: authorised?.actor_id || null,
+            authorised_at: authorised?.device_ts || null,
+            events,
+          };
+        });
+        let scoped = derived;
+        if (user.role === 'LAB_TECH' || user.role === 'PATHOLOGIST') {
+          scoped = derived.filter(s => !s.assigned_lab || s.assigned_lab === user.facility_id);
+        } else if (user.role === 'SUPERVISOR_MO') {
+          scoped = derived.filter(s => !s.phc || s.phc === user.facility_id || s.assigned_lab === user.facility_id);
+        }
+        sendJson(res, 200, { specimens: scoped });
         return;
       }
 

@@ -164,3 +164,62 @@ test('v:2 packet QR decodes byte-exact (ASCII-safe temp band, no mangled Unicode
   assert.equal(hit.data, raw, 'decoded QR payload must match the signed packet exactly');
   assert.equal(assessDispatchScan(hit.data, { myFacility: 'District Lab', myRole: 'labtech', nowMs: NOW }).ok, true);
 });
+
+test('acceptHandoff infers stage from status+role after a cross-device pull', () => {
+  const created = D.createSpecimen(D.emptyState(), {
+    patCode: 'PAT-3301', testType: 'Complete Blood Count', phc: 'Rampur PHC',
+    packTemp: '4', sealIntact: true, coldPackOk: true, volumeMl: 5,
+  }, D.ROLES.collector.actor, 'collector');
+  const id = created.specimen.id;
+  const otp1 = D.generateOtp(created.state, id, D.ROLES.collector.actor, 'collector');
+  // Simulate a receiver device that pulled only the projection (no transient stage hash).
+  const pulled = {
+    ...otp1.state,
+    specimens: otp1.state.specimens.map(s => s.id === id ? { ...s, handoffStage: 0, pendingOtpHash: null, pendingOtpCounter: null } : s),
+  };
+  const received = D.acceptHandoff(pulled, id, otp1.otp, D.ROLES.courier.actor, 'courier');
+  assert.equal(received.specimens.find(s => s.id === id).status, 'WITH_COURIER');
+
+  const otp2 = D.generateOtp(received, id, D.ROLES.courier.actor, 'courier');
+  const pulled2 = {
+    ...otp2.state,
+    specimens: otp2.state.specimens.map(s => s.id === id ? { ...s, handoffStage: 0, pendingOtpHash: null, pendingOtpCounter: null } : s),
+  };
+  const atLab = D.acceptHandoff(pulled2, id, otp2.otp, D.ROLES.labtech.actor, 'labtech');
+  assert.equal(atLab.specimens.find(s => s.id === id).status, 'RECEIVED');
+});
+
+test('courier scan handoff requires QR + matching BC barcode, then pickup/receive cleanly', () => {
+  const made = D.createSpecimen(D.emptyState(), {
+    patCode: 'PAT-3401', testType: 'Complete Blood Count', phc: 'Rampur PHC',
+    packTemp: '4', sealIntact: true, coldPackOk: true, volumeMl: 5,
+  }, D.ROLES.collector.actor, 'collector');
+  const id = made.specimen.id;
+  const packet = { qrVerified: true, checkedTubes: [id], missingTubes: [], payload: { v: 2, pkg: 'PKG-3401', ids: [id], from: 'Rampur PHC', to: 'District Lab', dt: new Date().toISOString(), tmp: '2-8C' } };
+  assert.throws(() => D.completeCourierScanHandoff(made.state, id, D.ROLES.courier.actor, 'courier', { ...packet, checkedTubes: [] }), /barcode match/i);
+
+  const picked = D.completeCourierScanHandoff(made.state, id, D.ROLES.courier.actor, 'courier', packet);
+  const p = picked.specimens.find(s => s.id === id);
+  assert.equal(p.status, 'WITH_COURIER');
+  const pickEv = picked.ledger[picked.ledger.length - 1];
+  assert.equal(pickEv.type, 'HANDOFF_TO_COURIER');
+  assert.equal(pickEv.payload_json.qr_verified, true);
+  assert.equal(pickEv.payload_json.barcode_verified, true);
+  assert.deepEqual(pickEv.payload_json.matched_tubes, [id]);
+
+  const received = D.completeCourierScanHandoff(picked, id, D.ROLES.courier.actor, 'courier', packet, { mode: 'RECEIVED' });
+  const r = received.specimens.find(s => s.id === id);
+  assert.equal(r.status, 'RECEIVED');
+  assert.equal(r.receivedBy, D.ROLES.courier.actor);
+  const recvEv = received.ledger[received.ledger.length - 1];
+  assert.equal(recvEv.type, 'RECEIVED_AT_LAB');
+  assert.equal(recvEv.payload_json.qr_verified, true);
+  assert.equal(recvEv.payload_json.barcode_verified, true);
+  assert.deepEqual(recvEv.payload_json.matched_tubes, [id]);
+  assert.throws(() => D.completeCourierScanHandoff(picked, id, D.ROLES.courier.actor, 'courier', { ...packet, missingTubes: [id] }, { mode: 'RECEIVED' }), /matched/i);
+
+  // Remote PHC tube not yet in the courier's local state can be initialized from the QR.
+  const remote = D.completeCourierScanHandoff({ ...D.emptyState(), online: false }, 'BC-09999', D.ROLES.courier.actor, 'courier',
+    { ...packet, checkedTubes: ['BC-09999'], payload: { ...packet.payload, ids: ['BC-09999'] } });
+  assert.equal(remote.specimens.find(s => s.id === 'BC-09999').status, 'WITH_COURIER');
+});

@@ -1,10 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useStore } from '../lib/store.jsx';
 import * as D from '../lib/domain.js';
-import { getApiBase, setApiBase } from '../lib/api.js';
+import { getApiBase, setApiBase, apiUrl } from '../lib/api.js';
 import { ScannerModal } from '../components/tools.jsx';
-import { RealQR } from '../components/art.jsx';
-import { dispatchQrPayloadFor, nextHandoffStage } from '../lib/codes.js';
 import './courier.css';
 
 const fmt = ts => (ts ? new Date(ts).toLocaleString(undefined, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—');
@@ -29,14 +27,6 @@ const elapsedLabel = spec => {
   const mins = Math.floor(ms / 60000);
   return `${Math.floor(mins / 60)}h ${mins % 60}m ago`;
 };
-const dropoffQrFor = (spec, S) => dispatchQrPayloadFor({
-  ids: [spec.id], stage: nextHandoffStage(spec),
-  dispatcher: riderName(S), fromFacility: spec.phc, toLab: spec.assignedLab,
-  dispatchTs: spec.dispatchedAt || spec.collectedAt,
-  tempBand: tempBandFor(spec),
-  prevHash: S.state.ledger.length ? S.state.ledger[S.state.ledger.length - 1].hash : D.GENESIS,
-  signKey: S.auth?.routeKeyHex || null,
-});
 const packetMetaFrom = a => (a?.payload?.v === 2 ? {
   pkg: a.pkg || a.payload.pkg,
   dispatchTs: a.dispatchTs || a.payload.dt,
@@ -121,12 +111,17 @@ function WrongRole({ S }) {
   );
 }
 
-function DeliveryCard({ spec, S }) {
+function DeliveryCard({ spec, S, onScan }) {
   const [temp, setTemp] = useState('4.5');
   const [reason, setReason] = useState(D.DELAY_REASONS[0]);
+  const [error, setError] = useState('');
   const handling = handlingFor(spec);
   const otpSession = S.otpSession?.specimenId === spec.id ? S.otpSession : null;
-  const act = async (fn) => { try { await fn(); } catch (e) { S.setMsg({ kind: 'err', text: e.message }); } };
+  const act = async (fn) => {
+    setError('');
+    try { await fn(); }
+    catch (e) { setError(e.message); S.setMsg({ kind: 'err', text: e.message }); }
+  };
   return (
     <article className="courier-delivery-card" data-testid={`courier-delivery-${spec.id}`}>
       <div className="courier-delivery-top">
@@ -142,6 +137,7 @@ function DeliveryCard({ spec, S }) {
         <span>{elapsedLabel(spec)}</span>
       </div>
       <div className={`courier-handling ${handling.tone}`}>{handling.label}</div>
+      {error && <div className="courier-error" data-testid={`courier-error-${spec.id}`}>{error}</div>}
       {(spec.excursion || D.isStuck(spec)) && (
         <div className="courier-alert">{spec.excursion ? '⚠ Cold-chain excursion on record' : `⏱ STUCK — ${D.isStuck(spec)}`}</div>
       )}
@@ -161,30 +157,35 @@ function DeliveryCard({ spec, S }) {
             </label>
             <button type="button" className="courier-btn courier-btn-outline" data-testid={`courier-report-delay-${spec.id}`} onClick={() => act(() => S.reportDelay(spec.id, { reason }))}>Report Delay</button>
           </div>
-          <button type="button" className="courier-btn courier-btn-primary courier-btn-wide" data-testid={`courier-handoff-${spec.id}`} onClick={() => act(() => S.issueOtp(spec.id))}>
-            Hand Off to Lab — Show QR &amp; OTP
+          <button type="button" className="courier-btn courier-btn-primary courier-btn-wide" data-testid={`courier-handoff-${spec.id}`} onClick={() => onScan?.(spec.id)}>
+            📷 Scan Lab Receipt QR
           </button>
-          {otpSession && (
-            <div className="courier-dropoff" data-testid={`courier-dropoff-${spec.id}`}>
-              <RealQR payload={dropoffQrFor(spec, S)} size={260} label={`Lab drop-off QR ${spec.id}`} />
-              <div>
-                <span className="courier-muted">Lab drop-off OTP</span>
-                <div className="courier-otp">{otpSession.otp}</div>
-                <span className="courier-muted">{spec.phc} → {spec.assignedLab}</span>
+          <details className="courier-otp-fallback">
+            <summary>Offline OTP fallback</summary>
+            <button type="button" className="courier-btn courier-btn-outline courier-btn-wide" data-testid={`courier-otp-btn-${spec.id}`} onClick={() => act(() => S.issueOtp(spec.id))}>
+              Show drop-off OTP
+            </button>
+            {otpSession && (
+              <div className="courier-dropoff" data-testid={`courier-dropoff-${spec.id}`}>
+                <div>
+                  <span className="courier-muted">Lab drop-off OTP</span>
+                  <div className="courier-otp">{otpSession.otp}</div>
+                  <span className="courier-muted">{spec.phc} → {spec.assignedLab}</span>
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </details>
         </>
       )}
     </article>
   );
 }
 
-function DeliveryList({ title, items, empty, S }) {
+function DeliveryList({ title, items, empty, S, onScan }) {
   return (
     <section className="courier-section">
       <h2>{title} <span>{items.length}</span></h2>
-      {items.length ? items.map(s => <DeliveryCard key={s.id} spec={s} S={S} />) : <p className="courier-muted">{empty}</p>}
+      {items.length ? items.map(s => <DeliveryCard key={s.id} spec={s} S={S} onScan={onScan} />) : <p className="courier-muted">{empty}</p>}
     </section>
   );
 }
@@ -192,10 +193,35 @@ function DeliveryList({ title, items, empty, S }) {
 function ScanTab({ S, scanOpen, setScanOpen, scanAssessment, setScanAssessment }) {
   const [otpById, setOtpById] = useState({});
   const [err, setErr] = useState('');
+  const [v1Barcode, setV1Barcode] = useState('');
   const packet = scanAssessment?.payload?.v === 2 ? scanAssessment : null;
   const packetMeta = packetMetaFrom(scanAssessment);
   const packetIds = packet?.payload?.ids || [];
   const specs = packetIds.map(id => S.state.specimens.find(s => s.id === id)).filter(Boolean);
+  const checked = (packet?.checkedTubes || []).map(x => String(x).toUpperCase());
+  const allMatched = !!packet && packetIds.length > 0
+    && packetIds.every(id => checked.includes(String(id).toUpperCase()))
+    && (packet.missingTubes || []).length === 0;
+  const pickupIds = packetIds.filter(id => {
+    const s = S.state.specimens.find(x => x.id === id);
+    return !s || s.status === 'COLLECTED';
+  });
+  const receiveIds = packetIds.filter(id => {
+    const s = S.state.specimens.find(x => x.id === id);
+    return s?.status === 'WITH_COURIER';
+  });
+  const confirmAll = async (ids, mode) => {
+    if (!allMatched) { setErr('Match all tube barcode(s) (BC-…) before marking received.'); return; }
+    setErr('');
+    try {
+      for (const id of ids) {
+        const verdict = await S.verifyCourierScan(id, packet);
+        if (verdict && verdict.ok === false) throw new Error(verdict.reason || 'Server details do not match this tube/packet.');
+      }
+      await S.confirmPacketReceiptMany(ids, packet, mode);
+    }
+    catch (e) { setErr(e.message); }
+  };
   const handling = packet ? (/do not refrigerate|ambient/i.test(packet.payload.tmp) ? 'amber' : 'cold') : 'cold';
   const accept = async (id) => {
     setErr('');
@@ -219,10 +245,34 @@ function ScanTab({ S, scanOpen, setScanOpen, scanAssessment, setScanAssessment }
           <p>Scan the sender's v:2 Dispatch Packet QR, then confirm each physical tube's Code-128 barcode.</p>
         </div>
       ) : scanAssessment.payload?.v !== 2 ? (
-        <div className="courier-summary" data-testid="courier-handoff-summary">
-          <strong>Handoff QR verified</strong>
-          <p>Specimen {scanAssessment.payload?.id || '—'} · stage {scanAssessment.payload?.st || '—'} · signature valid.</p>
-        </div>
+        (() => {
+          const id = String(scanAssessment.payload?.id || '').toUpperCase();
+          const spec = S.state.specimens.find(s => s.id === id);
+          const matched = v1Barcode.trim().toUpperCase() === id;
+          const mode = spec?.status === 'WITH_COURIER' ? 'RECEIVED' : 'WITH_COURIER';
+          const confirm = async () => {
+            if (!matched) return;
+            setErr('');
+            try {
+              await S.confirmPacketReceiptMany([id], {
+                qrVerified: true, checkedTubes: [id], missingTubes: [],
+                payload: { v: 2, pkg: `HANDOFF-${id}`, ids: [id], from: spec?.phc || 'PHC', to: spec?.assignedLab || 'District Lab', dt: new Date().toISOString(), tmp: '2-8C' },
+              }, mode);
+            } catch (e) { setErr(e.message); }
+          };
+          return (
+            <div className="courier-summary" data-testid="courier-handoff-summary">
+              <strong>✓ Handoff QR Verified</strong>
+              <p>Specimen {id || '—'} · stage {scanAssessment.payload?.st || '—'}. Step 2: match the physical BC-… barcode.</p>
+              <label className="courier-field"><span>Match Tube Barcode (BC-…)</span>
+                <input value={v1Barcode} onChange={e => setV1Barcode(e.target.value.toUpperCase())} placeholder={id || 'BC-...'} data-testid="courier-v1-barcode" /></label>
+              {!matched && <div className="courier-alert" data-testid="courier-v1-barcode-warning">Barcode must match {id || 'the scanned tube'} before confirming.</div>}
+              <button type="button" className="courier-btn courier-btn-primary courier-btn-wide" data-testid="courier-v1-confirm" disabled={!matched} onClick={confirm}>
+                {mode === 'RECEIVED' ? '✓ Barcode Matched — Mark Received at Lab' : '✓ Barcode Matched — Confirm Pickup (In Transit)'}
+              </button>
+            </div>
+          );
+        })()
       ) : (
         <div className="courier-summary" data-testid="courier-packet-summary">
           <div className="courier-summary-head">
@@ -246,50 +296,71 @@ function ScanTab({ S, scanOpen, setScanOpen, scanAssessment, setScanAssessment }
               </ul>
             </dd>
           </dl>
-          {specs.some(s => s.status === 'COLLECTED') && (
-            <div className="courier-accept-block">
-              <h3>Accept Pickup Custody</h3>
-              {specs.filter(s => s.status === 'COLLECTED').map(s => (
-                <div className="courier-accept-row" key={s.id}>
-                  <span className="courier-mono">{s.id}</span>
-                  <input inputMode="numeric" maxLength={6} placeholder="6-digit OTP" value={otpById[s.id] || ''}
-                    onChange={e => setOtpById(prev => ({ ...prev, [s.id]: e.target.value.replace(/\D/g, '').slice(0, 6) }))}
-                    data-testid={`courier-pickup-otp-${s.id}`} />
-                  <button type="button" className="courier-btn courier-btn-primary" data-testid={`courier-pickup-accept-${s.id}`} onClick={() => accept(s.id)}>Accept custody</button>
-                </div>
-              ))}
+          {!allMatched && (
+            <div className="courier-alert" data-testid="courier-barcode-warning">
+              Match all tube barcode(s) ({packetIds.join(', ')}) before marking received.
             </div>
           )}
-          {specs.some(s => s.status === 'WITH_COURIER') && (
-            <div className="courier-dropoff-list">
-              <h3>At Lab Drop-off</h3>
-              {specs.filter(s => s.status === 'WITH_COURIER').map(s => (
-                <div className="courier-dropoff-row" key={s.id}>
-                  <span className="courier-mono">{s.id}</span>
-                  <button type="button" className="courier-btn courier-btn-outline" data-testid={`courier-dropoff-issue-${s.id}`} onClick={() => S.issueOtp(s.id)}>Show Lab Drop-off QR &amp; OTP</button>
-                  {S.otpSession?.specimenId === s.id && (
-                    <div className="courier-dropoff" data-testid={`courier-dropoff-qr-${s.id}`}>
-                      <RealQR payload={dropoffQrFor(s, S)} size={260} label={`Lab drop-off QR ${s.id}`} />
-                      <div><span className="courier-muted">Drop-off OTP</span><div className="courier-otp">{S.otpSession.otp}</div></div>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
+          <div className="courier-scan-actions">
+            {pickupIds.length > 0 && (
+              <button type="button" className="courier-btn courier-btn-primary courier-btn-wide" data-testid="courier-confirm-pickup"
+                disabled={!allMatched} onClick={() => confirmAll(pickupIds, 'WITH_COURIER')}>
+                ✓ Barcode Matched — Confirm Pickup (In Transit)
+              </button>
+            )}
+            {receiveIds.length > 0 && (
+              <button type="button" className="courier-btn courier-btn-primary courier-btn-wide" data-testid="courier-mark-received"
+                disabled={!allMatched} onClick={() => confirmAll(receiveIds, 'RECEIVED')}>
+                ✓ Barcode Matched — Mark Received at Lab
+              </button>
+            )}
+          </div>
+          <details className="courier-otp-fallback" data-testid="courier-otp-fallback">
+            <summary>Offline OTP fallback</summary>
+            {specs.some(s => s.status === 'COLLECTED') && (
+              <div className="courier-accept-block">
+                <h3>Accept Pickup Custody (OTP)</h3>
+                {specs.filter(s => s.status === 'COLLECTED').map(s => (
+                  <div className="courier-accept-row" key={s.id}>
+                    <span className="courier-mono">{s.id}</span>
+                    <input inputMode="numeric" maxLength={6} placeholder="6-digit OTP" value={otpById[s.id] || ''}
+                      onChange={e => setOtpById(prev => ({ ...prev, [s.id]: e.target.value.replace(/\D/g, '').slice(0, 6) }))}
+                      data-testid={`courier-pickup-otp-${s.id}`} />
+                    <button type="button" className="courier-btn courier-btn-primary" data-testid={`courier-pickup-accept-${s.id}`} onClick={() => accept(s.id)}>Accept custody</button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {specs.some(s => s.status === 'WITH_COURIER') && (
+              <div className="courier-dropoff-list">
+                <h3>At Lab Drop-off (OTP)</h3>
+                {specs.filter(s => s.status === 'WITH_COURIER').map(s => (
+                  <div className="courier-dropoff-row" key={s.id}>
+                    <span className="courier-mono">{s.id}</span>
+                    <button type="button" className="courier-btn courier-btn-outline" data-testid={`courier-dropoff-issue-${s.id}`} onClick={async () => { try { await S.issueOtp(s.id); } catch (e) { setErr(e.message); } }}>Show Lab Drop-off OTP</button>
+                    {S.otpSession?.specimenId === s.id && (
+                      <div className="courier-dropoff" data-testid={`courier-dropoff-otp-${s.id}`}>
+                        <div><span className="courier-muted">Drop-off OTP</span><div className="courier-otp">{S.otpSession.otp}</div><span className="courier-muted">Scan the Lab Receipt QR on the lab website.</span></div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </details>
         </div>
       )}
     </div>
   );
 }
 
-function DeliveriesTab({ S }) {
+function DeliveriesTab({ S, onScan }) {
   const withCourier = S.state.specimens.filter(s => s.status === 'WITH_COURIER');
   const ready = S.state.specimens.filter(s => s.status === 'COLLECTED');
   return (
     <div className="courier-tab-body">
-      <DeliveryList title="In My Bag (Deliver Now)" items={withCourier} empty="Nothing in your bag right now." S={S} />
-      <DeliveryList title="Ready for Pickup" items={ready} empty="No tubes waiting for pickup." S={S} />
+      <DeliveryList title="In My Bag (Deliver Now)" items={withCourier} empty="Nothing in your bag right now." S={S} onScan={onScan} />
+      <DeliveryList title="Ready for Pickup" items={ready} empty="No tubes waiting for pickup." S={S} onScan={onScan} />
     </div>
   );
 }
@@ -335,6 +406,7 @@ export default function CourierApp() {
   const [tab, setTab] = useState('scan');
   const [scanOpen, setScanOpen] = useState(false);
   const [scanAssessment, setScanAssessment] = useState(null);
+  const [lastSync, setLastSync] = useState(null);
   const user = S.auth?.user;
   const demo = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('demo') === '1';
   const isCourier = user?.role === 'COURIER';
@@ -343,6 +415,27 @@ export default function CourierApp() {
   useEffect(() => {
     if (S.auth?.token && isCourier && online) void S.refreshSpecimens();
   }, [S.auth?.token, isCourier, online]);
+
+  useEffect(() => {
+    if (!S.auth?.token || !online || demo) return undefined;
+    let alive = true;
+    let es = null;
+    const refresh = async () => {
+      const r = await S.refreshSpecimens();
+      if (alive && r?.ok) setLastSync(new Date().toISOString());
+    };
+    const timer = setInterval(refresh, 8000);
+    try {
+      es = new EventSource(apiUrl(`/api/events/stream?token=${encodeURIComponent(S.auth.token)}`));
+      es.addEventListener('update', refresh);
+    } catch { es = null; }
+    return () => { alive = false; clearInterval(timer); es?.close(); };
+  }, [S.auth?.token, online, demo]);
+
+  useEffect(() => {
+    if (!S.auth?.token || !online) return;
+    if (tab === 'scan' || tab === 'deliveries') void S.refreshSpecimens();
+  }, [tab, S.auth?.token, online]);
 
   useEffect(() => {
     setScanOpen(false);
@@ -363,13 +456,13 @@ export default function CourierApp() {
       <header className="courier-topbar">
         <div>
           <strong>sample_setu Courier</strong>
-          <span>{user.name || D.ROLES.courier.actor} · {user.facility_id || 'Transit route'}</span>
+          <span>{user.name || D.ROLES.courier.actor} · {user.facility_id || 'Transit route'}{lastSync ? ` · synced ${fmt(lastSync)}` : ''}</span>
         </div>
         <span className={`courier-pill ${online ? 'ok' : 'off'}`} data-testid="courier-online-pill">{online ? 'Online' : 'Offline'}</span>
       </header>
       <main className="courier-main">
         {tab === 'scan' && <ScanTab S={S} scanOpen={scanOpen} setScanOpen={setScanOpen} scanAssessment={scanAssessment} setScanAssessment={setScanAssessment} />}
-        {tab === 'deliveries' && <DeliveriesTab S={S} />}
+        {tab === 'deliveries' && <DeliveriesTab S={S} onScan={() => { setTab('scan'); setScanOpen(true); }} />}
         {tab === 'profile' && <ProfileTab S={S} />}
       </main>
       <nav className="courier-tabbar" aria-label="Courier navigation">

@@ -244,3 +244,52 @@ test('pathologist 2FA: missing/invalid/replayed code 403, valid code authorises'
   ({ rows } = await pool.query('SELECT status FROM specimens WHERE specimen_id=$1', [j2.id]));
   assert.ok(['AUTHORISED', 'RESULT_LOCKED'].includes(rows[0].status));
 });
+
+function courierChainForScan(pat, seqBase = 900) {
+  let st = { ...D.emptyState(), nextSeq: seqBase };
+  const created = D.createSpecimen(st, {
+    patCode: pat, testType: 'Complete Blood Count', phc: 'Dharampur CHC',
+    packTemp: '4', sealIntact: true, coldPackOk: true, volumeMl: 5,
+  }, D.ROLES.collector.actor, 'collector');
+  st = created.state;
+  const id = created.specimen.id;
+  const o = D.generateOtp(st, id, D.ROLES.collector.actor, 'collector');
+  st = D.acceptHandoff(o.state, id, o.otp, D.ROLES.courier.actor, 'courier');
+  return { st, id };
+}
+function scanPacket(id, overrides = {}) {
+  return {
+    qrVerified: true, checkedTubes: [id], missingTubes: [],
+    payload: { v: 2, pkg: `PKG-${id.slice(-4)}`, ids: [id], from: 'Dharampur CHC', to: 'District Lab', dt: new Date().toISOString(), tmp: '2-8C' },
+    ...overrides,
+  };
+}
+
+test('COURIER with QR + matching barcode can commit RECEIVED_AT_LAB; missing barcode is 403', async (t) => {
+  if (!await reset(t)) return;
+  const courier = (await login('ravi.kumar@sample-setu', 'dev-courier-scan-ok')).body;
+  const { st, id } = courierChainForScan('PAT-9501');
+  assert.equal((await internalSync(st.ledger)).status, 200);
+  const received = D.completeCourierScanHandoff(st, id, D.ROLES.courier.actor, 'courier', scanPacket(id), { mode: 'RECEIVED' });
+  const ev = received.ledger[received.ledger.length - 1];
+  const wire = { ...ev, device_id: courier.device.device_id, signature: signEventCanonical(ev, courier.device.secret_hex) };
+  const ok = await post(courier, [wire]);
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.inserted, 1);
+  const row = (await pool.query('SELECT status FROM specimens WHERE specimen_id=$1', [id])).rows[0];
+  assert.equal(row.status, 'RECEIVED');
+});
+
+test('COURIER RECEIVED_AT_LAB without barcode_verified is rejected 403', async (t) => {
+  if (!await reset(t)) return;
+  const courier = (await login('ravi.kumar@sample-setu', 'dev-courier-scan-bad')).body;
+  const { st, id } = courierChainForScan('PAT-9502');
+  assert.equal((await internalSync(st.ledger)).status, 200);
+  const received = D.completeCourierScanHandoff(st, id, D.ROLES.courier.actor, 'courier', scanPacket(id), { mode: 'RECEIVED' });
+  const ev = structuredClone(received.ledger[received.ledger.length - 1]);
+  delete ev.payload_json.barcode_verified;
+  const wire = { ...ev, device_id: courier.device.device_id, signature: signEventCanonical(ev, courier.device.secret_hex) };
+  const bad = await post(courier, [wire]);
+  assert.equal(bad.status, 403, JSON.stringify(bad.body));
+  assert.match(bad.body.rejected[0].reason, /verified QR|barcode/i);
+});

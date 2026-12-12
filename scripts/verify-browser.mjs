@@ -46,7 +46,7 @@ try {
       if (m.type() !== 'error') return;
       // Expected probes: demo sign-in / patient-lookup call /api/*; with the API down the
       // Vite proxy returns 500 (browser logs it) and the app cleanly falls back offline.
-      if (/\/api\/(auth\/(login|me|step-up|invite|activate)|admin\/(invites|facility-requests)|system\/status|facilities\/register|health|patient-lookup|patients|sync\/events|alerts|notifications|worker\/sweep)/.test(m.location()?.url || '')) return; // expected offline-fallback probes
+      if (/\/api\/(auth\/(login|me|step-up|invite|activate)|admin\/(invites|facility-requests)|system\/status|facilities\/register|health|patient-lookup|patients|specimens|ledger\/head|events\/stream|sync\/events|alerts|notifications|worker\/sweep)/.test(m.location()?.url || '')) return; // expected offline-fallback probes
       errors.push(`console: ${m.text()} @ ${m.location()?.url || ''}`);
     });
     page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));

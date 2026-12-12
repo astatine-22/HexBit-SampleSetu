@@ -27,8 +27,32 @@ function rbacReason(user, n, projEntry) {
       return null;
     }
     case 'HANDOFF_TO_COURIER': case 'DELAY_REPORTED':
-      return role === 'COURIER' ? null : deny(`only COURIER may ${t}`);
-    case 'RECEIVED_AT_LAB': case 'QC_ACCEPTED': case 'QC_REJECTED': case 'RESULT_LOCKED': {
+      if (role !== 'COURIER') return deny(`only COURIER may ${t}`);
+      if (t === 'HANDOFF_TO_COURIER' && n.payload_json?.to && projEntry?.assigned_lab
+          && String(n.payload_json.to).toLowerCase() !== String(projEntry.assigned_lab).toLowerCase()) {
+        return deny(`packet destination ${n.payload_json.to} != assigned lab ${projEntry.assigned_lab}`);
+      }
+      return null;
+    case 'RECEIVED_AT_LAB': {
+      if (role === 'LAB_TECH') {
+        const targetLab = lab || (n.payloadText.match(/\bat\s+([^·]+)/)?.[1]?.trim());
+        if (targetLab && fac !== targetLab) return deny(`facility ${fac} != assigned lab ${targetLab}`);
+        return null;
+      }
+      if (role === 'COURIER') {
+        const p = n.payload_json || {};
+        const matched = Array.isArray(p.matched_tubes) ? p.matched_tubes.map(x => String(x).toUpperCase()) : [];
+        if (p.qr_verified !== true || p.barcode_verified !== true || !matched.includes(String(n.specimen_id).toUpperCase())) {
+          return deny('COURIER RECEIVED_AT_LAB requires verified QR + matching tube barcode');
+        }
+        if (p.to && projEntry?.assigned_lab && String(p.to).toLowerCase() !== String(projEntry.assigned_lab).toLowerCase()) {
+          return deny(`packet destination ${p.to} != assigned lab ${projEntry.assigned_lab}`);
+        }
+        return null;
+      }
+      return deny('only LAB_TECH or verified COURIER may RECEIVED_AT_LAB');
+    }
+    case 'QC_ACCEPTED': case 'QC_REJECTED': case 'RESULT_LOCKED': {
       if (role !== 'LAB_TECH') return deny(`only LAB_TECH may ${t}`);
       const targetLab = lab || (n.payloadText.match(/\bat\s+([^·]+)/)?.[1]?.trim());
       if (targetLab && fac !== targetLab) return deny(`facility ${fac} != assigned lab ${targetLab}`);

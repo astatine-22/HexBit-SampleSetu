@@ -16,6 +16,13 @@ const ROLE_LABELS = {
   SUPERVISOR_MO: 'Supervising Clinician / MO',
   DISTRICT_ADMIN: 'District Admin / Auditor',
 };
+const LAB_QUEUES = [
+  { key: 'incoming', label: 'Incoming (Transit)', statuses: ['WITH_COURIER'] },
+  { key: 'bench', label: 'QC Bench', statuses: ['RECEIVED'] },
+  { key: 'results', label: 'Result Entry', statuses: ['QC_ACCEPTED'] },
+  { key: 'signoff', label: 'Pathologist Sign-off', statuses: ['RESULT_LOCKED'] },
+  { key: 'done', label: 'Completed / Rejected', statuses: ['AUTHORISED', 'REJECTED', 'QUARANTINED'] },
+];
 const PROFILE_TIER = {
   PHC_STAFF: 'Field', COURIER: 'Field', LAB_TECH: 'Verification',
   PATHOLOGIST: 'Verification', SUPERVISOR_MO: 'Oversight', DISTRICT_ADMIN: 'Oversight',
@@ -148,6 +155,11 @@ export default function Dashboard({ goHome }) {
   const [showProfile, setShowProfile] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [demoMode, setDemoMode] = useState(demoModeFromClient);
+  const [labQueue, setLabQueue] = useState('incoming');
+  const [quickReceive, setQuickReceive] = useState({ code: '', otp: '' });
+  const [quickScanOpen, setQuickScanOpen] = useState(false);
+  const [lastSync, setLastSync] = useState(null);
+  const [registeredLabs, setRegisteredLabs] = useState([]);
   const [bagIds, setBagIds] = useState([]);
   const [bagPacket, setBagPacket] = useState(null);
   const [courierScanOpen, setCourierScanOpen] = useState(false);
@@ -181,6 +193,40 @@ export default function Dashboard({ goHome }) {
   const roleLabel = ROLE_LABELS[effectiveRole] || D.ROLES[state.role].label;
   const facility = authUser?.facility_id || D.ROLES[state.role].home;
   const isOversightRole = ['SUPERVISOR_MO', 'DISTRICT_ADMIN'].includes(effectiveRole);
+  const isLabRole = ['labtech', 'pathologist'].includes(state.role);
+
+  useEffect(() => {
+    if (effectiveRole === 'PATHOLOGIST') setLabQueue('signoff');
+    else if (effectiveRole === 'LAB_TECH') setLabQueue('incoming');
+  }, [effectiveRole]);
+
+  // Registered LAB facilities (real DB), merged with the reference lab list.
+  useEffect(() => {
+    let alive = true;
+    fetch(apiUrl('/api/facilities'), { signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(2500) : undefined })
+      .then(r => r.ok ? r.json() : null)
+      .then(body => { if (alive && Array.isArray(body?.facilities)) setRegisteredLabs(body.facilities.filter(f => /lab/i.test(f.facility_type || '')).map(f => f.facility_name)); })
+      .catch(() => { /* offline → reference labs only */ });
+    return () => { alive = false; };
+  }, []);
+
+  // Live projection hydration: SSE updates + 8s polling fallback in production.
+  useEffect(() => {
+    if (!S.auth?.token || !state.online || demoMode || !(isLabRole || effectiveRole === 'COURIER')) return undefined;
+    let alive = true;
+    let es = null;
+    const refresh = async () => {
+      const r = await S.refreshSpecimens();
+      if (alive && r?.ok) setLastSync(new Date().toISOString());
+    };
+    void refresh();
+    const timer = setInterval(refresh, 8000);
+    try {
+      es = new EventSource(apiUrl(`/api/events/stream?token=${encodeURIComponent(S.auth.token)}`));
+      es.addEventListener('update', refresh);
+    } catch { es = null; }
+    return () => { alive = false; clearInterval(timer); es?.close(); };
+  }, [S.auth?.token, state.online, demoMode, isLabRole, effectiveRole]);
 
   // Existing patients come only from real enrolled records (server feed or the
   // local intake cache). Raw specimen ledger rows are pseudonymous history and
@@ -260,9 +306,10 @@ export default function Dashboard({ goHome }) {
   ].filter(Boolean))), [S.auth?.user?.facility_id]);
   const labOptions = useMemo(() => Array.from(new Set([
     ...D.LABS,
+    ...registeredLabs,
     ...D.REFERENCE_FACILITIES.filter(f => /lab/i.test(f.facility_type)).map(f => f.facility_name),
     S.auth?.user?.facility_id,
-  ].filter(Boolean))), [S.auth?.user?.facility_id]);
+  ].filter(Boolean))), [S.auth?.user?.facility_id, registeredLabs]);
   const commonTestNames = [
     ...D.TEST_TYPES,
     'Blood Culture and Sensitivity',
@@ -404,6 +451,35 @@ export default function Dashboard({ goHome }) {
   const bagCandidates = state.specimens.filter(s => s.status === 'COLLECTED');
   const courierActive = state.specimens.filter(s => ['COLLECTED', 'WITH_COURIER'].includes(s.status));
   const courierFocus = courierActive.find(s => s.id === selectedId) || courierActive[0] || null;
+  const labQueueDef = LAB_QUEUES.find(q => q.key === labQueue) || LAB_QUEUES[0];
+  const labQueueItems = state.specimens.filter(s => labQueueDef.statuses.includes(s.status));
+  const labQueueCounts = Object.fromEntries(LAB_QUEUES.map(q => [q.key, state.specimens.filter(s => q.statuses.includes(s.status)).length]));
+  const listSpecimens = isLabRole ? labQueueItems : state.specimens.filter(s => filter === 'ALL' || s.status === filter);
+  const detailSpec = isLabRole
+    ? (labQueueItems.find(s => s.id === selectedId) || labQueueItems[0] || null)
+    : spec;
+  const quickReceiveSubmit = async (e) => {
+    e.preventDefault();
+    const id = quickReceive.code.trim().toUpperCase();
+    const target = state.specimens.find(s => s.id === id);
+    if (!id) { S.setMsg({ kind: 'err', text: 'Enter the tube barcode (BC-...).' }); return; }
+    if (!target) { S.setMsg({ kind: 'err', text: `Tube ${id} is not loaded yet — tap Refresh or Sync.` }); return; }
+    if (target.status !== 'WITH_COURIER') { S.setMsg({ kind: 'err', text: `${id} is ${target.status}, not in transit.` }); return; }
+    try {
+      await S.acceptOtp(id, quickReceive.otp, null);
+      setQuickReceive({ code: '', otp: '' });
+    } catch { /* message already shown */ }
+  };
+
+  // Keep the lab workbench useful after a status transition: follow the
+  // selected specimen into whichever queue now owns it.
+  useEffect(() => {
+    if (!isLabRole) return;
+    const selected = state.specimens.find(s => s.id === selectedId);
+    if (!selected || labQueueDef.statuses.includes(selected.status)) return;
+    const nextQueue = LAB_QUEUES.find(q => q.statuses.includes(selected.status));
+    if (nextQueue && nextQueue.key !== labQueue) setLabQueue(nextQueue.key);
+  }, [isLabRole, labQueue, labQueueDef, selectedId, state.specimens]);
   const toggleBagTube = (id) => {
     const target = bagCandidates.find(s => s.id === id);
     if (!target) return;
@@ -858,6 +934,48 @@ export default function Dashboard({ goHome }) {
 
         {tab === 'specimens' && (
           <>
+          {isLabRole && (
+            <div className="panel lab-workbench-head" data-testid="lab-workbench" style={{marginBottom:14}}>
+              <div style={{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap'}}>
+                <h3 style={{margin:0}}>Lab Workbench</h3>
+                <span className="lab-live-pill" data-testid="lab-live-indicator">
+                  <span className="online-dot" /> Live sync active
+                  {lastSync && <span className="muted small">· {fmt(lastSync)}</span>}
+                </span>
+                <button type="button" className="btn btn-outline btn-sm" style={{marginLeft:'auto'}} data-testid="lab-refresh"
+                  onClick={async () => { const r = await S.refreshSpecimens(); if (r?.ok) setLastSync(new Date().toISOString()); }}>Refresh</button>
+              </div>
+              {state.role === 'labtech' && (
+                <form className="lab-quick-receive" data-testid="lab-quick-receive" onSubmit={quickReceiveSubmit}>
+                  <label className="field"><span>Quick receive — Barcode</span>
+                    <input data-testid="lab-quick-code" value={quickReceive.code} onChange={e => setQuickReceive(q => ({ ...q, code: e.target.value.toUpperCase() }))} placeholder="BC-00410" /></label>
+                  <label className="field"><span>Courier OTP</span>
+                    <input data-testid="lab-quick-otp" inputMode="numeric" value={quickReceive.otp} onChange={e => setQuickReceive(q => ({ ...q, otp: e.target.value.replace(/\D/g, '').slice(0, 6) }))} placeholder="6-digit OTP" /></label>
+                  <button type="submit" className="btn btn-teal btn-sm" data-testid="lab-quick-receive-btn">Receive at Lab</button>
+                  <button type="button" className="btn btn-outline btn-sm" data-testid="lab-quick-scan" onClick={() => setQuickScanOpen(true)}>Verify Packet (USB / Paste)</button>
+                </form>
+              )}
+              <div className="lab-queue-pills" data-testid="lab-queue-pills">
+                {LAB_QUEUES.map(q => (
+                  <button key={q.key} type="button" className={`lab-queue-pill${labQueue === q.key ? ' active' : ''}`}
+                    data-testid={`lab-queue-${q.key}`} onClick={() => {
+                      setLabQueue(q.key);
+                      const first = state.specimens.find(s => q.statuses.includes(s.status));
+                      if (first) setSelectedId(first.id);
+                    }}>
+                    {q.label}<strong>{labQueueCounts[q.key]}</strong>
+                  </button>
+                ))}
+              </div>
+              <ScannerModal open={quickScanOpen} onClose={() => setQuickScanOpen(false)} expectedStage={null}
+                signKey={S.auth?.routeKeyHex || null} myFacility={S.auth?.user?.facility_id}
+                myRole={S.auth?.user?.role || S.state.role}
+                onVerified={(text, a) => {
+                  const id = a.payload?.v === 2 ? a.payload.ids?.[0] : a.payload?.id;
+                  if (id) { setQuickReceive(q => ({ ...q, code: String(id).toUpperCase() })); setSelectedId(id); }
+                }} />
+            </div>
+          )}
           {state.role === 'courier' && (
             <div className="panel courier-scan-panel" data-testid="courier-scan-workspace" style={{marginBottom:14}}>
               <div style={{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap'}}>
@@ -881,6 +999,27 @@ export default function Dashboard({ goHome }) {
                     : `✓ Handoff QR verified for ${courierScanResult.payload?.id || 'specimen'} — enter the spoken TOTP to accept custody.`}
                 </div>
               )}
+              {courierScanResult?.payload?.v === 2 && (() => {
+                const packet = courierScanResult;
+                const ids = packet.payload.ids || [];
+                const checked = (packet.checkedTubes || []).map(x => String(x).toUpperCase());
+                const allMatched = ids.length > 0 && ids.every(id => checked.includes(String(id).toUpperCase())) && (packet.missingTubes || []).length === 0;
+                const pickupIds = ids.filter(id => {
+                  const s = state.specimens.find(x => x.id === id);
+                  return !s || s.status === 'COLLECTED';
+                });
+                const receiveIds = ids.filter(id => state.specimens.find(x => x.id === id)?.status === 'WITH_COURIER');
+                const run = (list, mode) => { if (!allMatched) return; try { S.confirmPacketReceiptMany(list, packet, mode); } catch { /* message shown */ } };
+                return (
+                  <div data-testid="dashboard-courier-scan-actions" style={{marginTop:10}}>
+                    {!allMatched && <div className="msg err" style={{marginBottom:8}}>Match all tube barcode(s) ({ids.join(', ')}) before confirming custody.</div>}
+                    <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+                      {pickupIds.length > 0 && <button type="button" className="btn btn-teal" data-testid="dashboard-courier-pickup" disabled={!allMatched} onClick={() => run(pickupIds, 'WITH_COURIER')}>✓ Barcode Matched — Confirm Pickup (In Transit)</button>}
+                      {receiveIds.length > 0 && <button type="button" className="btn btn-teal" data-testid="dashboard-courier-receive" disabled={!allMatched} onClick={() => run(receiveIds, 'RECEIVED')}>✓ Barcode Matched — Mark Received at Lab</button>}
+                    </div>
+                  </div>
+                );
+              })()}
               <h4 style={{margin:'16px 0 6px'}}>Active packets ({courierActive.length})</h4>
               {courierActive.length ? (
                 <div style={{display:'grid',gap:6}}>
@@ -946,21 +1085,24 @@ export default function Dashboard({ goHome }) {
           )}
           <div className="spec-grid">
             <div>
-              <div className="inline-form" style={{marginBottom:12}}>
-                <label className="field"><span>Filter by status</span>
-                  <select value={filter} onChange={e=>setFilter(e.target.value)}>
-                    <option>ALL</option>{D.STATUSES.map(s=><option key={s}>{s}</option>)}
-                  </select></label>
-              </div>
-              {state.specimens.filter(s => filter==='ALL' || s.status===filter).map(s => (
-                <button key={s.id} className={`spec-item${spec && spec.id===s.id?' selected':''}`} onClick={() => { setSelectedId(s.id); setOtpInput(''); }}>
+              {!isLabRole && (
+                <div className="inline-form" style={{marginBottom:12}}>
+                  <label className="field"><span>Filter by status</span>
+                    <select value={filter} onChange={e=>setFilter(e.target.value)}>
+                      <option>ALL</option>{D.STATUSES.map(s=><option key={s}>{s}</option>)}
+                    </select></label>
+                </div>
+              )}
+              {isLabRole && <div className="small muted" style={{marginBottom:10}}>{labQueueDef.label} · {listSpecimens.length} specimen(s)</div>}
+              {listSpecimens.map(s => (
+                <button key={s.id} className={`spec-item${detailSpec && detailSpec.id===s.id?' selected':''}`} onClick={() => { setSelectedId(s.id); setOtpInput(''); }}>
                   <span className="row1"><strong className="hash-mono">{s.id}</strong><span className={`status ${s.status}`}>{s.status.replace(/_/g,' ')}</span></span>
                   <span className="small muted" style={{display:'block',marginTop:7}}>{D.visibleTestLabel(s, state.role)} · {s.phc}<br/>{s.patCode} · collected {fmt(s.collectedAt)}{s.excursion ? ' · ⚠ cold-chain excursion' : ''}</span>
                 </button>
               ))}
-              {!state.specimens.length && <p className="muted">No specimens. Register one in “Collect specimen”.</p>}
+              {!listSpecimens.length && <p className="muted">{isLabRole ? 'No specimens in this queue.' : 'No specimens. Register one in “Collect specimen”.'}</p>}
             </div>
-            {spec && <SpecimenDetail spec={spec} S={S} act={act} demoMode={demoMode} onPrint={() => setPrintSpec({ ...spec, testType: D.visibleTestLabel(spec, state.role) })} onSelectSpecimen={(id) => setSelectedId(id)}
+            {detailSpec && <SpecimenDetail spec={detailSpec} S={S} act={act} demoMode={demoMode} onPrint={() => setPrintSpec({ ...detailSpec, testType: D.visibleTestLabel(detailSpec, state.role) })} onSelectSpecimen={(id) => setSelectedId(id)}
               otpInput={otpInput} setOtpInput={setOtpInput} tempInput={tempInput} setTempInput={setTempInput}
               resultInput={resultInput} setResultInput={setResultInput} allEvents={state.ledger} />}
           </div>
@@ -1161,6 +1303,8 @@ function ProfileModal({ S, open, onClose }) {
   const languagesKnown = user.languages_known || '';
   const deviceChannel = user.device_channel || '';
   const allowedSignatureType = user.allowed_signature_type || '';
+  const isPathologist = String(user.role || '').toUpperCase() === 'PATHOLOGIST';
+  const isLabTeam = ['LAB_TECH', 'PATHOLOGIST'].includes(String(user.role || '').toUpperCase());
   const copyCode = async () => {
     if (!facilityCode || facilityCode === 'Not assigned') return;
     try { await navigator.clipboard.writeText(facilityCode); setCopied(true); setTimeout(() => setCopied(false), 2000); }
@@ -1189,6 +1333,7 @@ function ProfileModal({ S, open, onClose }) {
           {languagesKnown && <div className="profile-item"><span>Languages Known</span><strong data-testid="profile-languages">{languagesKnown}</strong></div>}
           {deviceChannel && <div className="profile-item"><span>Device Channel</span><strong data-testid="profile-device-channel">{deviceChannel}</strong></div>}
           {allowedSignatureType && <div className="profile-item"><span>Allowed Signature Type</span><strong data-testid="profile-signature-type">{allowedSignatureType}</strong></div>}
+          {isPathologist && <div className="profile-item"><span>Pathologist 2FA</span><strong data-testid="profile-2fa">{user.totp_enrolled ? 'Enrolled ✓' : 'Not enrolled — activate an invite'}</strong></div>}
           <div className="profile-item profile-code">
             <span>Facility Code</span>
             <strong className="hash-mono" data-testid="profile-facility-code">{facilityCode}</strong>
@@ -1198,6 +1343,7 @@ function ProfileModal({ S, open, onClose }) {
           </div>
         </div>
         <p className="small muted" style={{marginTop:12}}>Facility codes identify this PHC / lab on labels and reports. Share the code — never a patient's identity.</p>
+        {isLabTeam && <p className="small muted" style={{marginTop:8}} data-testid="lab-team-note">Lab team: a District Admin or Supervisor can invite a Pathologist / Lab Technician from <strong>Advanced / Ops → Staff Provisioning</strong>. Pathologist reports require an enrolled 2FA secret.</p>}
       </div>
     </div>
   );
@@ -1420,6 +1566,7 @@ function SpecimenDetail({ spec, S, act, demoMode = false, otpInput, setOtpInput,
   const cachedPatient = (S.patients || []).find(p => p.code === spec.patCode);
   const secondIdentifier = patientSecondId(cachedPatient);
   const safeTestLabel = D.visibleTestLabel(spec, S.state.role);
+  const rule = D.lookupTestRule(spec.testType);
   const showResultValue = D.canViewResultValue(S.state.role);
   const resultHiddenText = 'Result released — viewable by Supervising Clinician / Patient verification.';
   const packetMeta = scanOk?.payload?.v === 2 ? {
@@ -1494,6 +1641,27 @@ function SpecimenDetail({ spec, S, act, demoMode = false, otpInput, setOtpInput,
         </details>
       </div>
       </details>
+
+      {((spec.status === 'COLLECTED' && role === 'collector') || (spec.status === 'WITH_COURIER' && role === 'courier'))
+        && !(otpSession && spec.pendingOtpHash) && (
+        <div className="action-box sender-dispatch-qr" data-testid="sender-dispatch-qr" style={{ marginTop: 12 }}>
+          <h4>Dispatch Packet QR — receiver scans this</h4>
+          <p className="small">Courier scans this QR, then matches each printed <span className="hash-mono">BC-…</span> tube barcode to confirm custody.</p>
+          <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+            <RealQR payload={dispatchQrFor(spec, { ledger: allEvents, signKey: S.auth?.routeKeyHex || null, dispatcher: S.auth?.user?.name || D.ROLES[S.state.role].actor })} size={280} label={`Dispatch packet QR for ${spec.id}`} />
+            <div className="small" style={{ minWidth: 180, flex: 1 }}>
+              <div><strong>Packet:</strong> <span className="hash-mono">{spec.id}</span></div>
+              <div><strong>From:</strong> {spec.phc}</div>
+              <div><strong>To:</strong> {spec.assignedLab}</div>
+              <div><strong>Handling:</strong> {tempBandFor(spec)}</div>
+              <button type="button" className="btn btn-outline btn-sm" style={{ marginTop: 8 }}
+                onClick={async () => { try { await navigator.clipboard.writeText(dispatchQrFor(spec, { ledger: allEvents, signKey: S.auth?.routeKeyHex || null, dispatcher: S.auth?.user?.name || D.ROLES[S.state.role].actor })); } catch {} }}>
+                ⧉ Copy packet payload
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {issues.map((t,i) => <div key={i} className="msg err" style={{marginTop:12}}>{t}</div>)}
 
@@ -1580,6 +1748,49 @@ function SpecimenDetail({ spec, S, act, demoMode = false, otpInput, setOtpInput,
             onClose={() => setScanOpen(false)}
             onVerified={(text, a) => { if (a.payload?.v !== 2 && a.payload.id !== spec.id && onSelectSpecimen) onSelectSpecimen(a.payload.id); setScanOk(a); }} /></div>
       )}
+      {spec.status==='WITH_COURIER' && role==='labtech' && !(spec.pendingOtpHash && spec.handoffStage===2) && (
+        <div className="action-box" data-testid="lab-receive-box">
+          <h4>Receive Sample at Lab (Courier → Lab)</h4>
+          <div data-testid="lab-receipt-qr" style={{ display: 'flex', gap: 14, alignItems: 'flex-start', flexWrap: 'wrap', marginBottom: 10 }}>
+            <RealQR payload={dispatchQrPayloadFor({
+              ids: [spec.id], stage: 2, dispatcher: S.auth?.user?.name || 'Lab',
+              fromFacility: spec.phc, toLab: spec.assignedLab,
+              dispatchTs: spec.dispatchedAt || spec.collectedAt,
+              tempBand: tempBandFor(spec),
+              prevHash: allEvents.length ? allEvents[allEvents.length - 1].hash : '',
+              signKey: S.auth?.routeKeyHex || null,
+            })} size={280} label={`Lab receipt QR ${spec.id}`} />
+            <div className="small" style={{ minWidth: 170, flex: 1 }}>
+              <strong>Lab Receipt QR — courier scans this</strong>
+              <div><strong>Tube:</strong> <span className="hash-mono">{spec.id}</span></div>
+              <div><strong>From:</strong> {spec.phc}</div>
+              <div><strong>To:</strong> {spec.assignedLab}</div>
+              <div><strong>Handling:</strong> {tempBandFor(spec)}</div>
+            </div>
+          </div>
+          <p>Courier scans this QR + the tube barcode; server verifies the pair, then marks it Received.</p>
+          <form className="inline-form" onSubmit={e=>{e.preventDefault(); act(()=>S.acceptOtp(spec.id, otpInput)); setOtpInput(''); setScanOk(null);}}>
+            <label className="field"><span>Courier OTP</span><input inputMode="numeric" value={otpInput} onChange={e=>setOtpInput(e.target.value)} placeholder="6-digit OTP" required /></label>
+            <button className="btn btn-teal" type="submit">Receive at Lab</button>
+            <button type="button" className="btn btn-outline" data-testid="scan-qr-btn" onClick={() => setScanOpen(true)}>Verify Packet (USB / Paste)</button>
+          </form>
+          <ScannerModal open={scanOpen} expectedStage={2} signKey={S.auth?.routeKeyHex || null}
+            myFacility={S.auth?.user?.facility_id} myRole={S.auth?.user?.role || S.state.role} expectedSpecimenId={spec.id}
+            labReceipt
+            onClose={() => setScanOpen(false)}
+            onVerified={(text, a) => { if (a.payload?.v !== 2 && a.payload.id !== spec.id && onSelectSpecimen) onSelectSpecimen(a.payload.id); setScanOk(a); }} />
+          {scanOk && scanOk.payload?.v === 2 && (
+            <div className="packet-verify-card" data-testid="specimen-packet-card" style={{ border: '1px solid #a7f3d0', background: '#f4faf8', borderRadius: 10, padding: '10px 12px', margin: '10px 0 0' }}>
+              <strong>Dispatch Packet {scanOk.payload.pkg}</strong> · QR + tube barcode verified
+              <div className="small" style={{ marginTop: 6, lineHeight: 1.6 }}>
+                <div><strong>Dispatcher:</strong> {scanOk.payload.dsp} <span className="muted">({scanOk.payload.from})</span></div>
+                <div><strong>Destination:</strong> {scanOk.payload.to} · <strong>Expected tubes:</strong> {scanOk.payload.ids.join(', ')}</div>
+              </div>
+            </div>
+          )}
+          {scanOk && scanOk.payload?.v !== 2 && <div className="msg ok" data-testid="qr-verified-badge" style={{marginTop:10}}>✓ QR verified locally: {scanOk.payload.id} · stage {scanOk.payload.st} · signature valid.</div>}
+        </div>
+      )}
       {spec.status==='WITH_COURIER' && role==='courier' && (
         <div className="action-box"><h4>Record transit temperature reading (Courier)</h4>
           <p>This test expects <strong>{windowLabel}</strong>. An out-of-range reading permanently flags the specimen.</p>
@@ -1650,6 +1861,14 @@ function SpecimenDetail({ spec, S, act, demoMode = false, otpInput, setOtpInput,
       {spec.status==='QC_ACCEPTED' && role==='labtech' && (
         <div className="action-box"><h4>Enter &amp; lock result (Lab Technician)</h4>
           <p>Locking is irreversible. Only the Pathologist can authorise afterwards.</p>
+          {rule && (
+            <div className="lab-spec-ref" data-testid="lab-spec-reference">
+              <span><b>Container</b>{rule.container || rule.container_name || '—'}</span>
+              <span><b>Specimen</b>{rule.specimen_type || '—'}</span>
+              <span><b>Min volume</b>{D.minVolumeFor(spec.testType)} mL</span>
+              <span><b>Storage</b>{windowLabel}</span>
+            </div>
+          )}
           <form onSubmit={e=>{e.preventDefault(); act(()=>S.enterResult(spec.id, resultInput)); setResultInput('');}}>
             <label className="field"><span>Result (with units / reference note)</span>
               <textarea rows={3} value={resultInput} onChange={e=>setResultInput(e.target.value)} placeholder="e.g. Hb 12.1 g/dL — within reference range" required/></label>

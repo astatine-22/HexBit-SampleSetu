@@ -96,10 +96,20 @@ test('idempotent sync over HTTP: same batch twice inserts once, duplicates count
     const c2 = await post(handoff, courier.token);
     assert.deepEqual({ i: c2.body.inserted, d: c2.body.duplicates }, { i: 0, d: 1 });
 
-    const specs = await fetch(`${base}/api/specimens`).then(r => r.json());
+    const specs = await fetch(`${base}/api/specimens`, { headers: { Authorization: `Bearer ${courier.token}` } }).then(r => r.json());
     const proj = specs.specimens.find(s => s.specimen_id === id);
     assert.equal(proj.status, 'WITH_COURIER');
     assert.equal(proj.last_seq, 3);
+    assert.equal(proj.pat_code, 'PAT-7002');
+    assert.ok(Array.isArray(proj.events) && proj.events.length === 3);
+    const anonSpecs = await fetch(`${base}/api/specimens`);
+    assert.equal(anonSpecs.status, 401);
+    const head = await fetch(`${base}/api/ledger/head`, { headers: { Authorization: `Bearer ${courier.token}` } });
+    assert.equal(head.status, 200);
+    const headBody = await head.json();
+    assert.equal(headBody.seq, 3);
+    assert.match(headBody.prev_hash, /^[0-9a-f]{64}$/);
+    assert.equal((await fetch(`${base}/api/ledger/head`)).status, 401);
     const evs = await fetch(`${base}/api/specimens/${id}/events`).then(r => r.json());
     assert.deepEqual(evs.events.map(e => e.seq), [1, 2, 3]);
   } finally { server.close(); }
