@@ -184,3 +184,42 @@ test('public /api/catalog and /api/facilities endpoints return seeded reference 
   const migration = (await pool.query("SELECT 1 FROM schema_migrations WHERE version='008_reference_catalog'")).rowCount;
   assert.equal(migration, 1);
 });
+
+test('CR-06: sensitivity classes, Access Matrix masking, and HIV/STI specific consent gate', () => {
+  assert.equal(D.sensitiveCategoryFor('HIV-1/2 Antigen-Antibody Screen / NAAT'), 'HIV');
+  assert.equal(D.sensitiveCategoryFor('HIV Rapid Antibody Test'), 'HIV');
+  assert.equal(D.sensitiveCategoryFor('Syphilis Screen (RPR / VDRL)'), 'STI');
+  assert.equal(D.sensitiveCategoryFor('Sputum AFB Smear Microscopy'), 'TB');
+  assert.equal(D.sensitiveCategoryFor('Complete Blood Count'), null);
+  assert.equal(D.sensitiveCategoryFor('T1-HEM-001'), null);
+
+  assert.equal(D.visibleTestLabel({ testType: 'Complete Blood Count' }, 'courier'), 'Sealed Specimen Package');
+  assert.equal(D.visibleTestLabel({ testType: 'HIV Rapid Antibody Test' }, 'COURIER'), 'Sealed Specimen Package');
+  assert.equal(D.visibleTestLabel({ testType: 'HIV Rapid Antibody Test' }, 'auditor'), 'Protected Test Category (HIV/AIDS Act)');
+  assert.equal(D.visibleTestLabel({ testType: 'Sputum AFB Smear Microscopy' }, 'DISTRICT_ADMIN'), 'Protected Test Category (HIV/AIDS Act)');
+  assert.equal(D.visibleTestLabel({ testType: 'Complete Blood Count' }, 'auditor'), 'Complete Blood Count');
+  assert.equal(D.visibleTestLabel({ testType: 'HIV Rapid Antibody Test' }, 'labtech'), 'HIV Rapid Antibody Test');
+
+  assert.equal(D.canViewResultValue('collector'), false);
+  assert.equal(D.canViewResultValue('PHC_STAFF'), false);
+  assert.equal(D.canViewResultValue('courier'), false);
+  assert.equal(D.canViewResultValue('auditor'), false);
+  for (const role of ['labtech', 'pathologist', 'supervisor', 'LAB_TECH', 'PATHOLOGIST', 'SUPERVISOR_MO']) {
+    assert.equal(D.canViewResultValue(role), true, role);
+  }
+
+  const hivInput = {
+    patCode: 'PAT-3101', testType: 'HIV-1/2 Antigen-Antibody Screen / NAAT', phc: 'Rampur PHC',
+    packTemp: '4', sealIntact: true, coldPackOk: true, volumeMl: 10,
+  };
+  assert.throws(
+    () => D.createSpecimen(D.emptyState(), hivInput, D.ROLES.collector.actor, 'collector'),
+    /HIV\/AIDS Act 2017 specific informed consent/i,
+  );
+  const made = D.createSpecimen(D.emptyState(), { ...hivInput, hivConsent: true }, D.ROLES.collector.actor, 'collector');
+  assert.equal(made.specimen.hivConsent, true);
+  assert.equal(made.specimen.sensitiveCategory, 'HIV');
+  const collected = made.state.ledger.find(e => e.type === 'COLLECTED');
+  assert.match(collected.payload, /HIV\/AIDS Act 2017 specific informed consent recorded/);
+  assert.ok(!collected.payload.includes('Aarav'), 'label payload must never carry the patient name');
+});

@@ -51,6 +51,48 @@ export function lookupTestRule(testNameOrId) {
   return CATALOG_INDEX.get(catalogKey(testNameOrId)) || null;
 }
 
+/** Normalised sensitivity class for consent + masking decisions.
+ *  Returns null for the catalog's "None" / empty category. HIV and STI are
+ *  collapsed to stable codes so callers never hand-match long free text. */
+export function sensitiveCategoryFor(testNameOrId) {
+  const rule = lookupTestRule(testNameOrId);
+  const raw = String(rule?.sensitive_test_category || '').trim();
+  if (!raw || /^none$/i.test(raw)) return null;
+  if (/hiv/i.test(raw)) return 'HIV';
+  if (/\bsti\b/i.test(raw)) return 'STI';
+  if (/tuber|\btb\b/i.test(raw)) return 'TB';
+  if (/hepatitis/i.test(raw)) return 'HEPATITIS';
+  return raw.split(/[/(]/)[0].trim().toUpperCase() || null;
+}
+
+/* ---------- Access Matrix view helpers (CR-06 role masking) ---------- */
+const VIEW_ROLE_ALIASES = {
+  PHC_STAFF: 'collector', COURIER: 'courier', LAB_TECH: 'labtech',
+  PATHOLOGIST: 'pathologist', SUPERVISOR_MO: 'supervisor', DISTRICT_ADMIN: 'auditor',
+};
+export const normalizeViewRole = role => VIEW_ROLE_ALIASES[role] || role;
+
+/** Raw diagnostic values stay with the clinical bench (and patient release gate). */
+export function canViewResultValue(role) {
+  return ['labtech', 'pathologist', 'supervisor'].includes(normalizeViewRole(role));
+}
+
+/** Role-safe label for operational lists. Courier never sees tests; the
+ *  auditor masks sensitive/HIV categories per the Access Matrix. */
+export function visibleTestLabel(specOrTest, role) {
+  const testType = typeof specOrTest === 'string'
+    ? specOrTest
+    : String(specOrTest?.testType || specOrTest?.test_type || '');
+  const roleKey = normalizeViewRole(role);
+  if (roleKey === 'courier') return 'Sealed Specimen Package';
+  if (roleKey === 'auditor') {
+    const category = (typeof specOrTest === 'object' && specOrTest?.sensitiveCategory)
+      || sensitiveCategoryFor(testType);
+    return category ? 'Protected Test Category (HIV/AIDS Act)' : testType;
+  }
+  return testType;
+}
+
 export function minVolumeFor(testNameOrId, patientAgeYears = null) {
   const original = String(testNameOrId || '').trim();
   const legacyKey = Object.keys(MIN_VOLUME_ML).find(k => k.toLowerCase() === original.toLowerCase());
@@ -396,6 +438,11 @@ export function createSpecimen(stateIn, input, actor, role) {
   if (!pidCheck.valid) throw new Error(`${pidCheck.reason} Use the patient selector to generate a valid pseudonymised code (no names).`);
   const rule = lookupTestRule(input.testType);
   if (!rule) throw new Error('Pick a test type from the reference catalog.');
+  const sensitiveCategory = sensitiveCategoryFor(input.testType);
+  const requiresSpecificConsent = sensitiveCategory === 'HIV' || sensitiveCategory === 'STI';
+  if (requiresSpecificConsent && !input.hivConsent) {
+    throw new Error(`${sensitiveCategory} testing requires HIV/AIDS Act 2017 specific informed consent, recorded separately from general diagnostic consent.`);
+  }
   if (!input.sealIntact) throw new Error('Pre-seal check failed: confirm the tamper-evident seal is intact before registering.');
   if (!input.coldPackOk) throw new Error('Pre-seal check failed: conditioned cold packs / cold box must be confirmed before dispatch.');
   const temp = Number(input.packTemp);
@@ -417,6 +464,8 @@ export function createSpecimen(stateIn, input, actor, role) {
     collectedAt: ts, collector: actor, status: 'COLLECTED', sealIntact: true,
     holder: actor, courier: null, receivedBy: null, assignedLab: input.assignedLab || 'District Lab',
     volumeMl: volume, coldPackOk: true, preSealConfirmed: true,
+    sensitiveCategory: sensitiveCategory || null,
+    hivConsent: requiresSpecificConsent ? true : false,
     tempReadings: [{ t: ts, temp, by: actor, note: 'at packing' }],
     excursion: temp < window.minC || temp > window.maxC || (!frozenWindow && window.doNotRefrigerate && temp <= 8), result: null, resultHash: null,
     authorisedBy: null, authorisedAt: null, qc: null,
@@ -428,7 +477,7 @@ export function createSpecimen(stateIn, input, actor, role) {
     ? `${window.minC}–${window.maxC}°C ambient (no refrigeration)`
     : window.maxC <= 0 ? `${window.minC}–${window.maxC}°C frozen` : `${window.minC}–${window.maxC}°C transport`;
   appendEvent(state, { specimenId: id, type: 'COLLECTED', actor, role, ts,
-    payload: `${input.testType} · ${input.phc} · ${volume}mL (min ${minVol}) · ${transport} · pack ${temp}°C · seal intact · patient ${s.patCode}${s.recollectionOf ? ` · RECOLLECTION of ${s.recollectionOf}` : ''} · → ${s.assignedLab}` });
+    payload: `${input.testType} · ${input.phc} · ${volume}mL (min ${minVol}) · ${transport} · pack ${temp}°C · seal intact · patient ${s.patCode}${s.recollectionOf ? ` · RECOLLECTION of ${s.recollectionOf}` : ''}${requiresSpecificConsent ? ' · HIV/AIDS Act 2017 specific informed consent recorded' : ''} · → ${s.assignedLab}` });
   return { state, specimen: s };
 }
 export function collectSpecimen(stateIn, input, actor, role) {
@@ -589,6 +638,8 @@ export function orderRecollection(stateIn, id, actor, role) {
     holder: old.collector, courier: null, receivedBy: null, assignedLab: old.assignedLab,
     volumeMl: null, coldPackOk: false, preSealConfirmed: false, // PHC must confirm before dispatch
     tempReadings: [], excursion: false, result: null, resultHash: null,
+    sensitiveCategory: old.sensitiveCategory || sensitiveCategoryFor(old.testType),
+    hivConsent: old.hivConsent === true,
     authorisedBy: null, authorisedAt: null, qc: null,
     dispatchedAt: null, receivedAt: null, delays: [], recollectionOf: id,
     pendingOtpHash: null, pendingOtpCounter: null, handoffStage: 0,

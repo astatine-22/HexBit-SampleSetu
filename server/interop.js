@@ -1,17 +1,34 @@
 // FHIR R4 DiagnosticReport builder + LIMS export dispatch.
 // Hard gate lives in index.js (409 unless AUTHORISED); this module only
 // builds/records/dispatches for specimens already proven AUTHORISED.
+import { lookupTestRule, sensitiveCategoryFor } from '../src/lib/domain.js';
+import referenceCatalog from '../src/lib/referenceCatalog.json' with { type: 'json' };
 
-const TEST_CODES = [
-  [/Complete Blood Count/i, '58410-2', 'Complete blood count panel'],
-  [/Malaria/i, '11502-2', 'Malaria smear study'],
-  [/Sputum AFB/i, '11502-2', 'Acid fast bacilli sputum study'],
-  [/Serum Biochemistry/i, '11502-2', 'Serum chemistry panel'],
-  [/Dengue/i, '11502-2', 'Dengue NS1 antigen study'],
-];
+/** First real LOINC code in the catalog cell ("57021-8", "647-8 (ZN)", …).
+ *  Placeholder/annotation cells fall back to the generic laboratory panel. */
+function loincCodeFor(rule) {
+  const raw = String(rule?.loinc_code || '').trim();
+  const match = raw.match(/\b\d{3,5}-\d\b/);
+  return match ? match[0] : '11502-2';
+}
+function notifiableProgramFor(rule) {
+  if (rule?.notifiable_disease_flag !== true) return null;
+  const name = String(rule?.test_name || '');
+  const category = sensitiveCategoryFor(rule?.test_id || name);
+  if (category === 'HIV' || /hiv/i.test(name)) return 'NACO';
+  if (/tuber|\btb\b|sputum afb|cbnaat|mycobact/i.test(name)) return 'Nikshay / NTEP';
+  if (/malaria|dengue|chikungunya|leishman|filaria|encephalitis|zika|yellow fever/i.test(name)) return 'NCVBDC';
+  return 'IDSP';
+}
 function codeFor(testType) {
-  for (const [re, code, display] of TEST_CODES) if (re.test(testType || '')) return { code, display };
-  return { code: '11502-2', display: testType || 'Laboratory study' };
+  const rule = lookupTestRule(testType);
+  return {
+    code: loincCodeFor(rule),
+    display: rule?.test_name || testType || 'Laboratory study',
+    rule,
+    sensitiveCategory: sensitiveCategoryFor(rule?.test_id || testType),
+    notifiableProgram: notifiableProgramFor(rule),
+  };
 }
 
 export async function buildFhirReport(pool, specimenId) {
@@ -25,9 +42,33 @@ export async function buildFhirReport(pool, specimenId) {
   const authorised = [...events].reverse().find(e => e.event_type === 'REPORT_AUTHORISED');
   const patCode = (textOf(collected).match(/patient\s+(PAT-[A-Z0-9-]+)/i)?.[1]) || 'UNKNOWN';
   const testType = (textOf(collected).split('·')[0] || '').trim() || 'Laboratory study';
-  const { code, display } = codeFor(testType);
+  const { code, display, sensitiveCategory, notifiableProgram } = codeFor(testType);
   const resultText = locked?.payload_json?.result ?? null;
   const resultHash = locked?.payload_json?.result_hash ?? null;
+
+  const extension = [];
+  if (resultHash) {
+    extension.push({
+      url: 'https://sample-setu.example/fhir/StructureDefinition/result-lock-hash',
+      valueString: resultHash,
+    });
+  }
+  extension.push({
+    url: 'https://sample-setu.example/fhir/StructureDefinition/catalog-version',
+    valueString: referenceCatalog.catalogVersion,
+  });
+  if (notifiableProgram) {
+    extension.push({
+      url: 'https://sample-setu.example/fhir/StructureDefinition/notifiable-program',
+      valueString: notifiableProgram,
+    });
+  }
+  if (sensitiveCategory) {
+    extension.push({
+      url: 'https://sample-setu.example/fhir/StructureDefinition/sensitive-category',
+      valueString: sensitiveCategory,
+    });
+  }
 
   const report = {
     resourceType: 'DiagnosticReport',
@@ -51,10 +92,7 @@ export async function buildFhirReport(pool, specimenId) {
     issued: authorised?.device_ts || proj.updated_at,
     performer: authorised ? [{ reference: `Practitioner/${authorised.actor_id}`, identifier: { value: authorised.actor_id } }] : [],
     conclusion: resultText,
-    extension: resultHash ? [{
-      url: 'https://sample-setu.example/fhir/StructureDefinition/result-lock-hash',
-      valueString: resultHash,
-    }] : [],
+    extension,
   };
   return { report, proj, patCode, testType };
 }

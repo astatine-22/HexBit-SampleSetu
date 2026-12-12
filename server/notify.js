@@ -8,13 +8,49 @@
 export const MAX_RETRIES = 5;
 export const BASE_BACKOFF_MS = 5000;
 
+const SMS_ACTION_CODES = [
+  'TEMP_EXCURSION', 'COLD_CHAIN_EXCURSION', 'QC_REJECTED', 'SLA_WARNING', 'SLA_BREACH',
+  'RECOLLECTION_ORDERED', 'REASSIGNED', 'RESULT_LOCKED', 'REPORT_AUTHORISED',
+];
+const SMS_ACTION_SET = new Set(SMS_ACTION_CODES);
+
+/** TRAI DLT-safe SMS formatter (CR-23).
+ *  Outbound SMS carries only the specimen barcode + a machine action code.
+ *  Patient tokens, phone numbers, test/disease names and free-text notes are
+ *  deliberately discarded — the facility portal holds the contextual detail. */
+export function sanitizeSmsBody(body, { specimenId } = {}) {
+  const raw = String(body || '');
+  const candidate = String(specimenId || '').trim().toUpperCase();
+  const extracted = raw.toUpperCase().match(/\bBC-\d{5}\b/)?.[0] || null;
+  const sid = /^BC-\d{5}$/.test(candidate) ? candidate : extracted;
+
+  let action = raw.toUpperCase().match(/\b([A-Z][A-Z_]{3,40})\b/)?.[1] || null;
+  if (action && !SMS_ACTION_SET.has(action)) action = null;
+  if (!action) {
+    if (/excursion|cold[\s-]*chain/i.test(raw)) action = 'TEMP_EXCURSION';
+    else if (/qc[\s-]*reject|rejected\s+at\s+lab/i.test(raw)) action = 'QC_REJECTED';
+    else if (/sla[\s-]*breach|breach/i.test(raw)) action = 'SLA_BREACH';
+    else if (/sla[\s-]*warn|sla\s+warning/i.test(raw)) action = 'SLA_WARNING';
+    else if (/recollection/i.test(raw)) action = 'RECOLLECTION_ORDERED';
+    else if (/reassign/i.test(raw)) action = 'REASSIGNED';
+    else if (/result\s+locked/i.test(raw)) action = 'RESULT_LOCKED';
+    else if (/authoris/i.test(raw)) action = 'REPORT_AUTHORISED';
+    else action = 'ACTION_REQUIRED';
+  }
+
+  return sid
+    ? `sample_setu: Action required for specimen ${sid} (${action}). Open facility portal.`
+    : `sample_setu: Action required (${action}). Open facility portal.`;
+}
+
+
 /** Exponential backoff: base * 2^retryCount, capped at 2 hours. */
 export function computeBackoffMs(retryCount, baseMs = BASE_BACKOFF_MS, capMs = 2 * 3600_000) {
   return Math.min(capMs, baseMs * Math.pow(2, Math.max(0, retryCount)));
 }
 
 async function dispatchViaProvider(row) {
-  const body = row.body;
+  const body = row.channel === 'SMS' ? sanitizeSmsBody(row.body) : row.body;
   if (process.env.MSG91_AUTH_KEY) {
     const url = process.env.MSG91_API_URL || 'https://api.msg91.com/api/v5/flow/';
     const resp = await fetch(url, {
@@ -43,10 +79,11 @@ async function dispatchViaProvider(row) {
 
 /** Queue one outbox row, then attempt immediate dispatch. Returns the row. */
 export async function queueNotification(client, { alertId = null, recipientRole, recipientTarget, channel = 'IN_APP', template, body }) {
+  const safeBody = channel === 'SMS' ? sanitizeSmsBody(body) : body;
   const ins = await client.query(
     `INSERT INTO notification_outbox (alert_id, recipient_role, recipient_target, channel, template, body)
      VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [alertId, recipientRole, recipientTarget, channel, template, body]);
+    [alertId, recipientRole, recipientTarget, channel, template, safeBody]);
   const row = ins.rows[0];
   try {
     const ref = await dispatchViaProvider(row);
@@ -79,7 +116,8 @@ export async function dispatchOutbox(client, limitOrOpts = 50, maybeOpts = {}) {
   let sent = 0, failed = 0, deadLettered = 0;
   for (const row of rows) {
     try {
-      const ref = await dispatchFn(row);
+      const outbound = row.channel === 'SMS' ? { ...row, body: sanitizeSmsBody(row.body) } : row;
+      const ref = await dispatchFn(outbound);
       await client.query(
         `UPDATE notification_outbox SET status='SENT', provider_ref=$1, sent_at=$2, last_error=NULL WHERE notif_id=$3`,
         [ref, nowIso, row.notif_id]);

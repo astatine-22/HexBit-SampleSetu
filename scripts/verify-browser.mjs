@@ -4,6 +4,7 @@
 // dashboard: role switch → TOTP handoff ×2 → QC reject → hard-lock checks.
 import { chromium } from 'playwright-core';
 import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync } from 'node:fs';
 import { validatePidCheck } from '../src/lib/domain.js';
 
 const EXE = '/home/astatine/.cache/ms-playwright/chromium-1254/chrome-linux64/chrome';
@@ -32,7 +33,8 @@ try {
     try { const r = await fetch(BASE); if (r.ok) break; } catch {}
     await new Promise(r => setTimeout(r, 500));
   }
-  const browser = await chromium.launch({ executablePath: EXE, headless: true, args: ['--no-sandbox'] });
+  mkdirSync('/tmp/opencode', { recursive: true });
+  const browser = await chromium.launch({ ...(existsSync(EXE) ? { executablePath: EXE } : {}), headless: true, args: ['--no-sandbox'] });
 
   async function newPage(viewport, label) {
     const ctx = await browser.newContext({ viewport });
@@ -117,6 +119,24 @@ try {
   // Production default: real PHC sign-in, clean role-scoped workspace.
   await page.locator('[data-testid="auth-identifier"]').fill('asha.verma@dharampur.sample-setu');
   await page.locator('[data-testid="auth-password"]').fill('Demo@1234');
+  // Isolate the production sign-in from the shared dev API's login limiter
+  // (and from rate-limit state left by earlier runs).
+  const verifyUser = {
+    user_id: 'u-asha-phc', name: 'Asha Verma', email: 'asha.verma@dharampur.sample-setu',
+    role: 'PHC_STAFF', facility_id: 'Dharampur CHC', district_id: 'Chhattisgarh', facility_code: 'R-DHR-0001',
+  };
+  await page.route('**/api/auth/login', route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({
+      token: 'test.jwt.token', user: verifyUser,
+      device: { device_id: 'dev-verify-phc', secret_hex: 'ab'.repeat(32) },
+      requires_2fa: false,
+    }),
+  }));
+  await page.route('**/api/auth/me', route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ user: verifyUser }),
+  }));
   await page.locator('[data-testid="auth-login-btn"]').click();
   await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
   check('production: signed-in header shows real name', (await page.locator('[data-testid="signed-in-name"]').innerText()).includes('Asha Verma'));
@@ -129,6 +149,8 @@ try {
   check('production: passive connectivity pill shown', /Online|Offline/.test(await page.locator('[data-testid="connectivity-pill"]').innerText()));
   await page.locator('[data-testid="sign-out-btn"]').click();
   await page.locator('[data-testid="auth-screen"]').waitFor({ timeout: 10000 });
+  await page.unroute('**/api/auth/login');
+  await page.unroute('**/api/auth/me');
 
   // Opt in for judge/demo role switching; normal browsing has no Demo Mode bar.
   await page.goto(`${BASE}/?demo=1`, { waitUntil: 'networkidle' });

@@ -61,6 +61,39 @@ const patientRichMeta = (p, { includeReference = false } = {}) => {
   return bits;
 };
 
+/** CLSI CR-15 pseudonymous second identifier (never the patient name). */
+const patientSecondId = p => {
+  if (!p) return 'second identifier not cached';
+  const ageSex = [p.age, p.sex].filter(Boolean).join('');
+  const phone4 = last4(p.phone);
+  return [ageSex || null, phone4 ? `••••${phone4}` : null].filter(Boolean).join(' / ') || 'label + PAT';
+};
+
+/** Auditor ledger/list redaction for sensitive/HIV test names (CR-06). */
+const SENSITIVE_TEST_NAMES = Array.from(new Set([
+  ...D.REFERENCE_TESTS.filter(t => D.sensitiveCategoryFor(t.test_id)).map(t => t.test_name),
+  ...['Sputum AFB'].filter(n => D.sensitiveCategoryFor(n)),
+].filter(Boolean))).sort((a, b) => b.length - a.length);
+const ALL_TEST_NAMES = Array.from(new Set([
+  ...D.REFERENCE_TESTS.map(t => t.test_name),
+  'Complete Blood Count', 'Malaria Smear + RDT', 'Sputum AFB', 'Serum Biochemistry', 'Dengue NS1 Antigen',
+].filter(Boolean))).sort((a, b) => b.length - a.length);
+const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function redactPayloadForRole(payload, role) {
+  const roleKey = D.normalizeViewRole(role);
+  let out = String(payload ?? '');
+  const replaceAll = (names, label) => {
+    for (const name of names) {
+      if (name && out.toLowerCase().includes(name.toLowerCase())) {
+        out = out.replace(new RegExp(escapeRe(name), 'gi'), label);
+      }
+    }
+  };
+  if (roleKey === 'courier') replaceAll(ALL_TEST_NAMES, 'Sealed Specimen Package');
+  else if (roleKey === 'auditor') replaceAll(SENSITIVE_TEST_NAMES, 'Protected Test Category (HIV/AIDS Act)');
+  return out;
+}
+
 export default function Dashboard({ goHome }) {
   const S = useStore();
   const { state } = S;
@@ -73,7 +106,8 @@ export default function Dashboard({ goHome }) {
 
 
   // forms
-  const [cForm, setCForm] = useState({ patCode:'', testType:D.TEST_TYPES[0], phc:S.auth?.user?.facility_id || D.PHCS[0], packTemp:'4.0', sealIntact:false, coldPackOk:false, volumeMl:'4', assignedLab:D.LABS[0], recollectionOf:'' });
+  const [cForm, setCForm] = useState({ patCode:'', testType:D.TEST_TYPES[0], phc:S.auth?.user?.facility_id || D.PHCS[0], packTemp:'4.0', sealIntact:false, coldPackOk:false, volumeMl:'4', assignedLab:D.LABS[0], recollectionOf:'', hivConsent:false });
+  const [clsiIdConfirmed, setClsiIdConfirmed] = useState(true);
   const [collectedResult, setCollectedResult] = useState(null);
   const [patientTab, setPatientTab] = useState('existing'); // 'existing' | 'new'
   const [patientQuery, setPatientQuery] = useState('');
@@ -181,6 +215,8 @@ export default function Dashboard({ goHome }) {
   const selectedMinVolume = D.minVolumeFor(cForm.testType, selectedPatient?.age);
   const selectedPatientAge = Number(selectedPatient?.age);
   const isMinorPatient = Number.isFinite(selectedPatientAge) && selectedPatientAge < 18;
+  const selectedSensitivity = D.sensitiveCategoryFor(cForm.testType);
+  const requiresSpecificConsent = selectedSensitivity === 'HIV' || selectedSensitivity === 'STI';
   const collectedSpecimen = collectedResult ? (state.specimens.find(s => s.id === collectedResult.id) || collectedResult) : null;
   const tempGuideLabel = selectedWindow.maxC <= 0
     ? `${selectedWindow.minC}–${selectedWindow.maxC}°C Frozen`
@@ -446,6 +482,7 @@ export default function Dashboard({ goHome }) {
             <form className="panel" onSubmit={e => {
               e.preventDefault();
               if (!cForm.patCode) { S.setMsg({ kind:'err', text:'Select an existing patient or register a new patient before registering the specimen.' }); return; }
+              if (requiresSpecificConsent && !cForm.hivConsent) { S.setMsg({ kind:'err', text:'Record the HIV/AIDS Act 2017 specific informed consent before collecting this sensitive test.' }); return; }
               act(() => {
                 const out = S.collect({ ...cForm, patientAgeYears: selectedPatient?.age, recollectionOf: cForm.recollectionOf || undefined });
                 setCollectedResult(out.specimen);
@@ -622,7 +659,7 @@ export default function Dashboard({ goHome }) {
                 )}
               </div>
               <label className="field"><span>Test Type</span>
-                <select data-testid="test-type-select" value={cForm.testType} onChange={e=>setCForm({...cForm,testType:e.target.value})}>
+                <select data-testid="test-type-select" value={cForm.testType} onChange={e=>setCForm({...cForm,testType:e.target.value,hivConsent:false})}>
                   <optgroup label="Common Rural PHC">
                     {commonTestNames.map(t => <option key={t} value={t}>{D.TEST_TYPE_LABELS?.[t] || t} — {t}</option>)}
                   </optgroup>
@@ -649,6 +686,14 @@ export default function Dashboard({ goHome }) {
                   : selectedWindow.maxC <= 0
                     ? `frozen transport prepared at ${selectedWindow.minC}–${selectedWindow.maxC}°C.`
                     : `conditioned cold packs / cold box ready (${selectedWindow.minC}–${selectedWindow.maxC}°C maintained in transit).`}</span></label>
+              {requiresSpecificConsent && (
+                <label className="checkrow" data-testid="hiv-consent-row"><input type="checkbox" data-testid="hiv-consent-check" checked={cForm.hivConsent}
+                  onChange={e=>setCForm({...cForm,hivConsent:e.target.checked})} required/>
+                  <span><strong>HIV/AIDS Act 2017 specific informed consent recorded</strong> (separate from general diagnostic consent).</span></label>
+              )}
+              <label className="checkrow" data-testid="clsi-id-row"><input type="checkbox" data-testid="clsi-id-check" checked={clsiIdConfirmed}
+                onChange={e=>setClsiIdConfirmed(e.target.checked)}/>
+                <span>CLSI 2-identifier check: <span className="hash-mono">{cForm.patCode || 'PAT-…'}</span> + {patientSecondId(selectedPatient)} (no name on the tube).</span></label>
               <button className="btn btn-teal" type="submit">Generate barcode &amp; register</button>
               {demoMode && state.role !== 'collector' && <p className="small" style={{marginTop:10}}>Note: you are acting as <strong>{D.ROLES[state.role].label}</strong> — registration will be refused. Switch to the PHC Nurse role from <strong>Demo Mode</strong> below.</p>}
             </form>
@@ -736,12 +781,12 @@ export default function Dashboard({ goHome }) {
               {state.specimens.filter(s => filter==='ALL' || s.status===filter).map(s => (
                 <button key={s.id} className={`spec-item${spec && spec.id===s.id?' selected':''}`} onClick={() => { setSelectedId(s.id); setOtpInput(''); }}>
                   <span className="row1"><strong className="hash-mono">{s.id}</strong><span className={`status ${s.status}`}>{s.status.replace(/_/g,' ')}</span></span>
-                  <span className="small muted" style={{display:'block',marginTop:7}}>{s.testType} · {s.phc}<br/>{s.patCode} · collected {fmt(s.collectedAt)}{s.excursion ? ' · ⚠ cold-chain excursion' : ''}</span>
+                  <span className="small muted" style={{display:'block',marginTop:7}}>{D.visibleTestLabel(s, state.role)} · {s.phc}<br/>{s.patCode} · collected {fmt(s.collectedAt)}{s.excursion ? ' · ⚠ cold-chain excursion' : ''}</span>
                 </button>
               ))}
               {!state.specimens.length && <p className="muted">No specimens. Register one in “Collect specimen”.</p>}
             </div>
-            {spec && <SpecimenDetail spec={spec} S={S} act={act} onPrint={() => setPrintSpec(spec)} onSelectSpecimen={(id) => setSelectedId(id)}
+            {spec && <SpecimenDetail spec={spec} S={S} act={act} onPrint={() => setPrintSpec({ ...spec, testType: D.visibleTestLabel(spec, state.role) })} onSelectSpecimen={(id) => setSelectedId(id)}
               otpInput={otpInput} setOtpInput={setOtpInput} tempInput={tempInput} setTempInput={setTempInput}
               resultInput={resultInput} setResultInput={setResultInput} allEvents={state.ledger} />}
           </div>
@@ -766,7 +811,7 @@ export default function Dashboard({ goHome }) {
                 <tr key={ev.seq} style={!chain.ok && ev.seq===chain.atSeq ? {background:'#fdecec'} : undefined}>
                   <td>{ev.seq}</td><td style={{whiteSpace:'nowrap'}}>{fmt(ev.ts)}</td><td className="hash-mono">{ev.specimenId}</td>
                   <td><strong>{ev.type}</strong></td><td>{ev.actor}<br/><span className="muted small">{D.ROLES[ev.role]?.label}</span></td>
-                  <td style={{minWidth:200}}>{ev.payload}</td>
+                  <td style={{minWidth:200}}>{redactPayloadForRole(ev.payload, state.role)}</td>
                   <td className="hash-mono">{shortHash(ev.hash,10)}<br/><span className="muted">← {shortHash(ev.prevHash,10)}</span></td>
                   <td><span className={`sync-badge ${ev.sync}`}>{ev.sync}</span></td>
                 </tr>))}
@@ -873,7 +918,7 @@ function Oversight({ S, act, selectSpecimen, showOps = false }) {
             <button key={s.id} className="spec-item" onClick={() => selectSpecimen(s.id)}>
               <span className="row1"><strong className="hash-mono">{s.id}</strong><span className={`status ${s.status}`}>{s.status.replace(/_/g,' ')}</span></span>
               <span className="small muted" style={{display:'block',marginTop:6}}>
-                {[s.excursion && '⚠ cold-chain excursion', s.qc?.result==='REJECT' && `QC rejected: ${s.qc.reason}`, s.delays?.length && `${s.delays.length} delay report(s)`, D.isStuck(s) && `STUCK: ${D.isStuck(s)}`].filter(Boolean).join(' · ')}
+                {D.visibleTestLabel(s, S.state.role)} · {[s.excursion && '⚠ cold-chain excursion', s.qc?.result==='REJECT' && `QC rejected: ${s.qc.reason}`, s.delays?.length && `${s.delays.length} delay report(s)`, D.isStuck(s) && `STUCK: ${D.isStuck(s)}`].filter(Boolean).join(' · ')}
               </span>
             </button>
           ))}
@@ -1170,7 +1215,7 @@ function DeviceRevocation({ S, act }) {
             <div key={s.id} className="facility-request">
               <div className="facility-request-main">
                 <div className="row1"><strong className="hash-mono">{s.id}</strong><span className="status WITH_COURIER">WITH COURIER</span></div>
-                <div className="small muted">{s.testType} · currently {s.courier || 'unassigned'} · → {s.assignedLab}</div>
+                <div className="small muted">{D.visibleTestLabel(s, S.state.role)} · currently {s.courier || 'unassigned'} · → {s.assignedLab}</div>
               </div>
               <div className="facility-request-actions">
                 <button className="btn btn-outline btn-sm" data-testid={`reassign-${s.id}`} onClick={() => reassign(s.id)}>Reassign</button>
@@ -1196,6 +1241,11 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
   const [copied, setCopied] = useState(false);
   const [twoFa, setTwoFa] = useState('');
   const events = allEvents.filter(e => e.specimenId === spec.id);
+  const cachedPatient = (S.patients || []).find(p => p.code === spec.patCode);
+  const secondIdentifier = patientSecondId(cachedPatient);
+  const safeTestLabel = D.visibleTestLabel(spec, S.state.role);
+  const showResultValue = D.canViewResultValue(S.state.role);
+  const resultHiddenText = 'Result released — viewable by Supervising Clinician / Patient verification.';
   const arrivalTemp = Number(tempInput);
   const arrivalEntered = String(tempInput).trim() !== '' && Number.isFinite(arrivalTemp);
   const window = D.tempWindowFor(spec.testType);
@@ -1227,7 +1277,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
       <div style={{display:'flex',gap:14,flexWrap:'wrap',alignItems:'flex-start'}}>
         <div>
           <h3 style={{marginBottom:2}} className="hash-mono">{spec.id}</h3>
-          <div className="small muted">{spec.testType} · {spec.phc} · patient {spec.patCode}<br/>Collected {fmt(spec.collectedAt)} by {spec.collector}{spec.volumeMl ? ` · ${spec.volumeMl}mL` : ' · volume check pending'} · → {spec.assignedLab}{spec.recollectionOf ? ` · RECOLLECTION of ${spec.recollectionOf}` : ''}{D.isStuck(spec) ? ` · ⚠ STUCK: ${D.isStuck(spec)}` : ''}</div>
+          <div className="small muted">{safeTestLabel} · {spec.phc} · patient {spec.patCode} · <span data-testid="clsi-second-id">2nd ID: {secondIdentifier}</span><br/>Collected {fmt(spec.collectedAt)} by {spec.collector}{spec.volumeMl ? ` · ${spec.volumeMl}mL` : ' · volume check pending'} · → {spec.assignedLab}{spec.recollectionOf ? ` · RECOLLECTION of ${spec.recollectionOf}` : ''}{D.isStuck(spec) ? ` · ⚠ STUCK: ${D.isStuck(spec)}` : ''}</div>
         </div>
         <span style={{marginLeft:'auto',display:'flex',gap:8,alignItems:'center'}}><button className="btn btn-outline btn-sm" data-testid="print-label-btn" onClick={() => onPrint && onPrint()}>🖨 Print Label</button><span className={`status ${spec.status}`} style={{fontSize:13,padding:'7px 14px'}}>{spec.status.replace(/_/g,' ')}</span></span>
       </div>
@@ -1244,7 +1294,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
           </div>
           <div className="custody-barcode">
             <RealBarcode text={spec.id} height={52}/>
-            <div className="hash-mono" style={{fontWeight:800,marginTop:6}}>{spec.id} · {spec.patCode} · {spec.testType}</div>
+            <div className="hash-mono" style={{fontWeight:800,marginTop:6}}>{spec.id} · {spec.patCode} · {safeTestLabel}</div>
             <button className="btn btn-outline btn-sm" data-testid="copy-payload-btn" style={{marginTop:10}}
               onClick={async () => { try { await navigator.clipboard.writeText(qrFor(spec, allEvents, S.auth?.secretHex)); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { setCopied('failed'); setTimeout(() => setCopied(false), 2000); } }}>
               {copied === true ? '✓ Payload copied' : copied === 'failed' ? 'Copy failed — use Inspect below' : '⧉ Copy Payload'}
@@ -1399,7 +1449,9 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
       )}
       {spec.status==='RESULT_LOCKED' && (
         <div className="action-box"><h4>Result locked — awaiting authorisation</h4>
-          <p style={{color:'var(--ink)',fontSize:15}}>{spec.result}</p>
+          {showResultValue
+            ? <p style={{color:'var(--ink)',fontSize:15}}>{spec.result}</p>
+            : <p className="small" data-testid="result-masked">{resultHiddenText}</p>}
           <p className="small">Lock hash <span className="hash-mono">{shortHash(spec.resultHash,14)}</span>. Only the Authorising Pathologist role can release this report.</p>
           <label className="field" style={{maxWidth:240}}><span>Pathologist 2FA TOTP code (server-verified on sync)</span>
             <input data-testid="path-2fa-input" inputMode="numeric" value={twoFa} onChange={e => setTwoFa(e.target.value)} placeholder="6-digit code" /></label>
@@ -1408,7 +1460,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
             <button className="btn btn-outline" onClick={() => act(() => S.quarantine(spec.id, 'integrity concern at review'))}>Quarantine instead</button>
           </div></div>
       )}
-      {spec.status==='AUTHORISED' && <div className="msg ok" style={{marginTop:14}}>✓ Report authorised by {spec.authorisedBy} · {fmt(spec.authorisedAt)}. Patients can verify it in the “Patient verification” tab. Locked result: “{spec.result}”</div>}
+      {spec.status==='AUTHORISED' && <div className="msg ok" style={{marginTop:14}}>✓ Report authorised by {spec.authorisedBy} · {fmt(spec.authorisedAt)}. Patients can verify it in the “Patient verification” tab. {showResultValue ? `Locked result: “${spec.result}”` : resultHiddenText}</div>}
       {spec.status==='QUARANTINED' && <div className="msg err" style={{marginTop:14}}>Quarantined for recollection — this specimen must never produce a report. The decision is permanent in the ledger.</div>}
       {(S.state.role==='supervisor') && (
         <div className="action-box" style={{borderColor:'#274156',background:'#f2f6fa'}}><h4>Supervising Clinician — exception handling</h4>
@@ -1426,7 +1478,7 @@ function SpecimenDetail({ spec, S, act, otpInput, setOtpInput, tempInput, setTem
 
       <h4 style={{margin:'20px 0 2px'}}>Custody timeline</h4>
       <ul className="timeline">
-        {events.map(ev => <li key={ev.seq}><span className="ev">{ev.type.replace(/_/g,' ')}</span> — {ev.payload}
+        {events.map(ev => <li key={ev.seq}><span className="ev">{ev.type.replace(/_/g,' ')}</span> — {redactPayloadForRole(ev.payload, S.state.role)}
           <div className="meta">{fmt(ev.ts)} · {ev.actor} ({D.ROLES[ev.role]?.label}) · seq {ev.seq} · <span className="hash-mono">{shortHash(ev.hash,8)}</span> · {ev.sync}</div></li>)}
       </ul>
     </div>

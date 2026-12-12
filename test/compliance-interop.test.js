@@ -3,7 +3,9 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import * as D from '../src/lib/domain.js';
 import { syncBatch } from '../server/sync.js';
+import { sanitizeSmsBody, queueNotification } from '../server/notify.js';
 import { createPool, createServer } from '../server/index.js';
+import { createRateLimiter } from '../server/security.js';
 import { seedUsers, DEMO_PASSWORD } from '../server/seed.js';
 import { hexToBytes } from '../src/lib/sha256.js';
 import { ensureTestDb, testDbUrl } from './_db.js';
@@ -20,7 +22,7 @@ before(async () => {
   if (!dbOk) return;
   await pool.query('TRUNCATE custody_events, specimens, device_keys, patient_pii, lims_exports, exception_alerts, notification_outbox, users RESTART IDENTITY CASCADE');
   await seedUsers(pool);
-  server = createServer(pool);
+  server = createServer(pool, { loginLimiter: createRateLimiter({ limit: 1000, windowMs: 60_000 }) });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -51,9 +53,10 @@ const call = async (method, path, sess, body) => {
     body: body ? JSON.stringify(body) : undefined });
   return { status: r.status, body: await r.json().catch(() => ({})) };
 };
-async function build(pat, seqBase, upto) {
+async function build(pat, seqBase, upto, opts = {}) {
   chain.nextSeq = seqBase;
-  const created = D.createSpecimen(chain, { patCode: pat, testType: 'Complete Blood Count', phc: 'Dharampur CHC', packTemp: '4.0', sealIntact: true, coldPackOk: true, volumeMl: 5 },
+  const { testType = 'Complete Blood Count', extra = {} } = opts;
+  const created = D.createSpecimen(chain, { patCode: pat, testType, phc: 'Dharampur CHC', packTemp: '4.0', sealIntact: true, coldPackOk: true, volumeMl: 10, ...extra },
     D.ROLES.collector.actor, 'collector');
   chain = created.state;
   const id = created.specimen.id;
@@ -141,6 +144,12 @@ test('FHIR/LIMS gate: 409 unless AUTHORISED; final DiagnosticReport only for aut
   assert.equal(fhir.body.conclusion, 'Hb 9.4 g/dL — low');
   assert.equal(fhir.body.specimen[0].reference, `Specimen/${ids.AUTH.id}`);
   assert.ok(fhir.body.identifier.some(i => i.system.includes('custody-head-hash') && i.value));
+  // CR-18: real LOINC via the 100-test catalog + catalog-version extension.
+  assert.equal(fhir.body.code.coding[0].system, 'http://loinc.org');
+  assert.equal(fhir.body.code.coding[0].code, '57021-8', JSON.stringify(fhir.body.code));
+  const ext = Object.fromEntries((fhir.body.extension || []).map(e => [e.url.split('/').pop(), e.valueString]));
+  assert.equal(ext['catalog-version'], '2026.12-r1');
+  assert.equal(ext['notifiable-program'], undefined, 'CBC is not notifiable');
 
   const exp = await call('POST', `/api/interop/lims/export/${ids.AUTH.id}`, path, {});
   assert.equal(exp.status, 200, JSON.stringify(exp.body));
@@ -183,4 +192,51 @@ test('BLE telemetry: 9.6°C reading appends TEMP_EXCURSION + alert + supervisor 
   assert.equal(r.body.excursions, 0);
   const oks = (await pool.query(`SELECT count(*)::int AS n FROM custody_events WHERE specimen_id=$1 AND event_type='TEMP_OK'`, [spec.id])).rows[0].n;
   assert.equal(oks, 1);
+});
+
+test('CR-23: SMS payloads strip PAT/phone/test names; IN_APP keeps contextual detail', async (t) => {
+  if (!guard(t)) return;
+  const raw = 'sample_setu ALERT BC-00411: patient Sunita Devi PAT-RMP-7K4M9 HIV positive, Malaria smear +91 98765 43210 temp excursion 11.3°C';
+  const safe = sanitizeSmsBody(raw, { specimenId: 'BC-00411' });
+  assert.equal(safe, 'sample_setu: Action required for specimen BC-00411 (TEMP_EXCURSION). Open facility portal.');
+  for (const forbidden of ['Sunita', 'PAT-RMP', '98765', 'HIV', 'Malaria', '11.3']) {
+    assert.ok(!safe.includes(forbidden), `SMS must not contain ${forbidden}`);
+  }
+  assert.equal(sanitizeSmsBody('QC rejected for BC-00410 after Sputum AFB (TB)'), 'sample_setu: Action required for specimen BC-00410 (QC_REJECTED). Open facility portal.');
+
+  const queued = await queueNotification(pool, {
+    recipientRole: 'SUPERVISOR_MO', recipientTarget: '+919800000099', channel: 'SMS', template: 'excursion_test', body: raw,
+  });
+  assert.equal(queued.body, safe);
+  const inApp = await queueNotification(pool, {
+    recipientRole: 'SUPERVISOR_MO', recipientTarget: 'Dharampur CHC (MO)', channel: 'IN_APP', template: 'excursion_inapp_test',
+    body: 'Cold-chain excursion on BC-00411 — HIV test requires confidential MO review.',
+  });
+  assert.equal(inApp.body, 'Cold-chain excursion on BC-00411 — HIV test requires confidential MO review.');
+});
+
+test('CR-16/CR-18: TB + HIV authorised exports carry real LOINC, notifiable program and HIV confidentiality flag', async (t) => {
+  if (!guard(t)) return;
+  const lab = await login('meena.joshi@districtlab.sample-setu', 'dev-lab-cr16');
+  const path = await login('dr.rao@districtlab.sample-setu', 'dev-path-cr16');
+  const secretHex = (await pool.query("SELECT totp_2fa_secret FROM users WHERE user_id='u-rao-path'")).rows[0].totp_2fa_secret;
+  const cases = [
+    { token: 'PAT-9711', seq: 5100, testType: 'Sputum AFB', code: '647-8', program: 'Nikshay / NTEP', sensitive: 'TB' },
+    { token: 'PAT-9712', seq: 5120, testType: 'HIV-1/2 Antigen-Antibody Screen / NAAT', code: '42600-7', program: 'NACO', sensitive: 'HIV', extra: { hivConsent: true } },
+  ];
+  for (const [idx, c] of cases.entries()) {
+    const rec = await build(c.token, c.seq, 'QC_ACCEPTED', { testType: c.testType, extra: c.extra });
+    const er = await call('POST', `/api/specimens/${rec.id}/enter-result`, lab, { result_text: `${c.testType} bench result`, device_id: lab.device.device_id });
+    assert.equal(er.status, 200, JSON.stringify(er.body));
+    const code = D.hotpCode(hexToBytes(secretHex), D.totpCounter() + (idx === 0 ? -1 : 1));
+    const au = await call('POST', `/api/specimens/${rec.id}/authorise`, path, { totp_2fa_code: code, device_id: path.device.device_id });
+    assert.equal(au.status, 200, JSON.stringify(au.body));
+    const fhir = await call('GET', `/api/interop/fhir/DiagnosticReport/${rec.id}`, path);
+    assert.equal(fhir.status, 200, JSON.stringify(fhir.body));
+    assert.equal(fhir.body.code.coding[0].code, c.code, JSON.stringify(fhir.body.code));
+    const ext = Object.fromEntries((fhir.body.extension || []).map(e => [e.url.split('/').pop(), e.valueString]));
+    assert.equal(ext['catalog-version'], '2026.12-r1');
+    assert.equal(ext['notifiable-program'], c.program);
+    assert.equal(ext['sensitive-category'], c.sensitive);
+  }
 });
