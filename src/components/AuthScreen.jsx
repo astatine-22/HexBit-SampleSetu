@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { Logo } from './art.jsx';
 import { useStore, demoModeFromClient } from '../lib/store.jsx';
 import * as D from '../lib/domain.js';
+import { apiUrl, getApiBase, setApiBase } from '../lib/api.js';
 
 const ROLE_TIERS = { collector:'Field', courier:'Field', labtech:'Verification', pathologist:'Verification', supervisor:'Oversight', auditor:'Oversight' };
 const ROLE_LABELS = {
@@ -54,6 +56,8 @@ export default function AuthScreen({ goHome, initialMode = 'staff' }) {
   const [busy, setBusy] = useState(false);
   const [apiUp, setApiUp] = useState(null);
   const [status, setStatus] = useState(null);
+  const [serverUrl, setServerUrl] = useState(() => getApiBase());
+  const isNative = Capacitor.isNativePlatform();
 
   const [inviteCode, setInviteCode] = useState('');
   const [invite, setInvite] = useState(null);
@@ -79,10 +83,10 @@ export default function AuthScreen({ goHome, initialMode = 'staff' }) {
 
   useEffect(() => {
     let alive = true;
-    fetch('/api/health', { signal: AbortSignal.timeout(1600) })
+    fetch(apiUrl('/api/health'), { signal: AbortSignal.timeout(1600) })
       .then(r => { if (alive) setApiUp(r.ok); })
       .catch(() => { if (alive) setApiUp(false); });
-    fetch('/api/system/status', { signal: AbortSignal.timeout(2000) })
+    fetch(apiUrl('/api/system/status'), { signal: AbortSignal.timeout(2000) })
       .then(r => r.ok ? r.json() : null)
       .then(body => { if (alive && body) setStatus(body); })
       .catch(() => { /* unknown → keep demo fallback */ });
@@ -199,6 +203,18 @@ export default function AuthScreen({ goHome, initialMode = 'staff' }) {
       <header className="auth-topbar"><div className="inner">
         <button className="brand" style={{background:'none',border:'none',padding:0}} onClick={goHome}><Logo/> sample_setu</button>
         <span className={`status ${apiPill.cls}`} data-testid="auth-offline-pill">{apiPill.text}</span>
+        {(isNative || apiUp === false) && (
+          <details className="server-url-box" data-testid="server-url-box" style={{marginLeft:'auto'}}>
+            <summary className="small">Server URL</summary>
+            <div style={{display:'flex',gap:6,alignItems:'center',marginTop:6,flexWrap:'wrap'}}>
+              <input data-testid="server-url-input" value={serverUrl} onChange={e => setServerUrl(e.target.value)}
+                placeholder="http://192.168.1.10:8787" style={{minWidth:220}} />
+              <button type="button" className="btn btn-outline btn-sm" data-testid="server-url-save"
+                onClick={() => { setApiBase(serverUrl); window.location.reload(); }}>Save &amp; retry</button>
+            </div>
+            <span className="small muted">Point a physical Android phone at the LAN/HTTPS API origin. Web mode stays relative.</span>
+          </details>
+        )}
         <button className="btn btn-outline btn-sm" onClick={goHome}>← Home</button>
       </div></header>
 

@@ -1,0 +1,11 @@
+{
+  "appId": "in.samplesetu.app",
+  "appName": "SampleSetu Courier",
+  "webDir": "dist-courier",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}

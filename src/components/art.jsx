@@ -43,7 +43,7 @@ export function RealQR({ payload, size = 92, label }) {
   for (let r = 0; r < count; r++) for (let c = 0; c < count; c++)
     if (isDark(r, c)) cells.push(<rect key={`${r}-${c}`} x={c} y={r} width="1" height="1"/>);
   return (
-    <svg viewBox={`-2 -2 ${count + 4} ${count + 4}`} width={size} height={size} className="real-qr" role="img"
+    <svg viewBox={`-4 -4 ${count + 8} ${count + 8}`} width={size} height={size} className="real-qr" role="img"
       aria-label={label || `QR code: ${payload}`} data-payload={payload} style={{ background:'#fff', display:'block' }}>
       <g fill="#0F172A">{cells}</g>
     </svg>

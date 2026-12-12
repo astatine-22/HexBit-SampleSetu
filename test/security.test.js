@@ -11,6 +11,7 @@ import {
   verifySmsWebhook, signSmsWebhook, DEV_SMS_WEBHOOK_SECRET, DEV_CORS_ORIGINS,
 } from '../server/security.js';
 import { hexToBytes } from '../src/lib/sha256.js';
+import { apiUrl, getApiBase, setApiBase } from '../src/lib/api.js';
 import { ensureTestDb, testDbUrl } from './_db.js';
 
 let URL_DB = testDbUrl();
@@ -29,6 +30,24 @@ before(async () => {
 });
 after(async () => { server?.close(); await pool?.end(); });
 const guard = (t) => { if (!dbOk) { t.skip('Postgres not running'); return false; } return true; };
+
+test('api base helper: relative web paths and normalized LAN origin; Capacitor CORS origins', () => {
+  const original = getApiBase();
+  try {
+    setApiBase('');
+    assert.equal(getApiBase(), '');
+    assert.equal(apiUrl('/api/health'), '/api/health');
+    assert.equal(apiUrl('api/health'), 'api/health');
+    setApiBase('http://192.168.1.10:8787///');
+    assert.equal(getApiBase(), 'http://192.168.1.10:8787');
+    assert.equal(apiUrl('/api/patients?limit=200'), 'http://192.168.1.10:8787/api/patients?limit=200');
+    assert.equal(apiUrl('api/health'), 'http://192.168.1.10:8787/api/health');
+  } finally {
+    setApiBase(original);
+  }
+  assert.ok(DEV_CORS_ORIGINS.includes('https://localhost'));
+  assert.ok(DEV_CORS_ORIGINS.includes('capacitor://localhost'));
+});
 
 test('assertProductionConfig throws on missing/short/demo secrets in production only', () => {
   // production + missing → throws

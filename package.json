@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:client": "vite --host 127.0.0.1",
+    "dev:courier": "vite --mode courier --host 127.0.0.1 --port 5174",
+    "build:courier": "vite build --mode courier",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test": "node --test --test-concurrency=1 test/*.test.js",
@@ -13,9 +15,15 @@
     "db:schema": "psql postgresql://sample_setu:sample_setu@127.0.0.1:5433/sample_setu -f server/schema.sql",
     "db:migrate": "node server/migrate.js",
     "catalog:import": "node scripts/import-reference-data.mjs",
+    "mobile:sync": "npm run build:courier && npx cap sync android",
+    "mobile:apk": "npm run mobile:sync && (cd android && ./gradlew assembleDebug)",
     "backup": "bash ops/pg-backup.sh"
   },
   "dependencies": {
+    "@capacitor-mlkit/barcode-scanning": "^7.5.0",
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/cli": "^7.6.11",
+    "@capacitor/core": "^7.6.11",
     "jsqr": "^1.4.0",
     "pg": "^8.23.1",
     "qrcode-generator": "^2.0.4",

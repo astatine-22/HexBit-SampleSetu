@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useMemo, useRef, useState 
 import * as D from './domain.js';
 import { signEventCanonical } from './codes.js';
 import { sha256Hex } from './sha256.js';
+import { apiUrl } from './api.js';
 import { buildSeedPatients, LEGACY_PATIENT_CODES } from '../../server/data/seedPatients.js';
 
 export const SERVER_ROLE = { collector: 'PHC_STAFF', courier: 'COURIER', labtech: 'LAB_TECH', pathologist: 'PATHOLOGIST', supervisor: 'SUPERVISOR_MO', auditor: 'DISTRICT_ADMIN' };
@@ -159,7 +160,7 @@ export function StoreProvider({ children }) {
     }
     (async () => {
       try {
-        const resp = await fetch('/api/auth/me', {
+        const resp = await fetch(apiUrl('/api/auth/me'), {
           headers: { Authorization: `Bearer ${auth.token}` },
           signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(3500) : undefined,
         });
@@ -171,7 +172,7 @@ export function StoreProvider({ children }) {
         }
         const body = await resp.json().catch(() => null);
         if (resp.ok && body?.user) {
-          const nextAuth = { ...auth, user: { ...auth.user, ...body.user }, offline: false };
+          const nextAuth = { ...auth, user: { ...auth.user, ...body.user }, offline: false, routeKeyHex: body.route_key_hex || auth.routeKeyHex || null };
           setAuth(nextAuth);
           const fe = Object.entries(SERVER_ROLE).find(([, v]) => v === body.user.role)?.[0];
           if (fe) setState(s => ({ ...s, role: fe }));
@@ -207,7 +208,7 @@ export function StoreProvider({ children }) {
     if (offline) { keepReferenceFallback(); return () => { alive = false; }; }
     (async () => {
       try {
-        const resp = await fetch('/api/patients?limit=200', {
+        const resp = await fetch(apiUrl('/api/patients?limit=200'), {
           headers: { Authorization: `Bearer ${auth.token}` },
           signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined,
         });
@@ -255,7 +256,7 @@ export function StoreProvider({ children }) {
       }
     };
     const role = state.role, actor = D.ROLES[role].actor;
-    const authPayload = (body) => ({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, offline: false });
+    const authPayload = (body) => ({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, routeKeyHex: body.route_key_hex || null, offline: false });
     const applyAuth = (a) => {
       setAuth(a);
       const fe = Object.entries(SERVER_ROLE).find(([, v]) => v === a.user?.role)?.[0];
@@ -272,7 +273,7 @@ export function StoreProvider({ children }) {
         const remaining = []; const syncedCodes = [];
         for (const q of queue) {
           try {
-            const resp = await fetch('/api/patients', {
+            const resp = await fetch(apiUrl('/api/patients'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
               signal: patientFetchSignal(),
@@ -300,7 +301,7 @@ export function StoreProvider({ children }) {
           }, 0);
           const qs = new URLSearchParams({ limit: '500' });
           if (since) qs.set('since', new Date(since).toISOString());
-          const resp = await fetch(`/api/patients?${qs.toString()}`, {
+          const resp = await fetch(apiUrl(`/api/patients?${qs.toString()}`), {
             headers: { Authorization: `Bearer ${auth.token}` }, signal: patientFetchSignal(),
           });
           const body = await resp.json().catch(() => null);
@@ -323,7 +324,7 @@ export function StoreProvider({ children }) {
         try {
           const signedPending = pending.map(e => auth?.secretHex
             ? { ...e, device_id: auth.deviceId, signature: signEventCanonical(e, auth.secretHex) } : e);
-          const resp = await fetch('/api/sync/events', {
+          const resp = await fetch(apiUrl('/api/sync/events'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...(auth?.token ? { Authorization: `Bearer ${auth.token}` } : {}) },
             body: JSON.stringify({ events: signedPending, totp_2fa_code: pendingTotpRef.current }),
@@ -386,7 +387,7 @@ export function StoreProvider({ children }) {
         let stored = false, reason = '', serverUpdatedAt = null;
         if (state.online && auth?.token) {
           try {
-            const resp = await fetch('/api/patients', {
+            const resp = await fetch(apiUrl('/api/patients'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
               signal: patientFetchSignal(),
@@ -424,7 +425,7 @@ export function StoreProvider({ children }) {
       findDuplicate: (fields) => D.findSoftDuplicate(patients, fields),
       bootstrapInstance: async (payload = {}) => {
         try {
-          const resp = await fetch('/api/system/bootstrap', {
+          const resp = await fetch(apiUrl('/api/system/bootstrap'), {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             signal: patientFetchSignal(), body: JSON.stringify(payload),
           });
@@ -441,7 +442,7 @@ export function StoreProvider({ children }) {
       },
       registerFacility: async (payload = {}) => {
         try {
-          const resp = await fetch('/api/facilities/register', {
+          const resp = await fetch(apiUrl('/api/facilities/register'), {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             signal: patientFetchSignal(), body: JSON.stringify(payload),
           });
@@ -465,27 +466,27 @@ export function StoreProvider({ children }) {
         const acct = DEMO_LOGIN[feRole];
         const device_id = `demo-device-${feRole}`;
         try {
-          const resp = await fetch('/api/auth/login', {
+          const resp = await fetch(apiUrl('/api/auth/login'), {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email: acct.email, password: 'Demo@1234', device_id }),
           });
           const body = await resp.json().catch(() => null);
           if (!resp.ok || !body?.token) throw new Error(body?.error || 'login failed');
-          setAuth({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, offline: false });
+          setAuth({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, routeKeyHex: body.route_key_hex || null, offline: false });
           setMsg({ kind: 'ok', text: `Signed in (server-verified): ${body.user.email} · ${body.user.role} @ ${body.user.facility_id} · device ${body.device.device_id}` });
         } catch {
           setAuth({ user: {
             user_id: acct.user_id, name: acct.name || null, email: acct.email, phone: acct.phone || null,
             role: SERVER_ROLE[feRole], facility_id: acct.facility_id,
             district_id: 'Chhattisgarh', facility_code: acct.facility_code || null,
-          }, token: null, deviceId: device_id, secretHex: sha256Hex(`${acct.email}|${device_id}|offline-demo`), offline: true });
+          }, token: null, deviceId: device_id, secretHex: sha256Hex(`${acct.email}|${device_id}|offline-demo`), routeKeyHex: null, offline: true });
           setMsg({ kind: 'info', text: `API server unreachable — offline demo session for ${acct.email} (local fallback; run 'npm run server' for real JWT + provisioning).` });
         }
         setState(s => ({ ...s, role: feRole }));
       },
       loginWith: async (identifier, password) => {
         const device_id = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-        const resp = await fetch('/api/auth/login', {
+        const resp = await fetch(apiUrl('/api/auth/login'), {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ identifier, password, device_id }),
         }).catch(() => null);
@@ -506,7 +507,7 @@ export function StoreProvider({ children }) {
       },
       verifyStepUp: async (code) => {
         if (!pendingAuth?.token) return false;
-        const resp = await fetch('/api/auth/step-up', {
+        const resp = await fetch(apiUrl('/api/auth/step-up'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pendingAuth.token}` },
           body: JSON.stringify({ totp_2fa_code: code }),
@@ -524,14 +525,14 @@ export function StoreProvider({ children }) {
       cancelStepUp: () => { setPendingAuth(null); setMsg({ kind: 'info', text: '2FA sign-in cancelled.' }); },
       lookupInvite: async (code) => {
         try {
-          const r = await fetch(`/api/auth/invite/${encodeURIComponent(code)}`);
+          const r = await fetch(apiUrl(`/api/auth/invite/${encodeURIComponent(code)}`));
           const body = await r.json().catch(() => null);
           return { status: r.status, body };
         } catch { return { status: 0, body: { error: 'API unreachable — invite activation needs connectivity.' } }; }
       },
       activateInvite: async ({ code, password }) => {
         const device_id = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-        const resp = await fetch('/api/auth/activate', {
+        const resp = await fetch(apiUrl('/api/auth/activate'), {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code, password, device_id }),
         }).catch(() => null);
@@ -567,7 +568,7 @@ export function StoreProvider({ children }) {
         setOtpSession({ specimenId: id, otp: out.otp });
         return out;
       }, out => `TOTP issued (valid ~60–90s incl. ±1 window for clock drift): ${out.otp}. Read it to the receiver verbally — no internet/SMS needed; their device recomputes the same HMAC code locally.`),
-      acceptOtp: (id, otp) => run(() => D.acceptHandoff(state, id, otp, actor, role),
+      acceptOtp: (id, otp, packet = null) => run(() => D.acceptHandoff(state, id, otp, actor, role, packet),
         '2-party handoff verified in the ledger. Custody transferred.'),
       recordTemp: (id, temp) => run(() => D.recordTemp(state, id, temp, actor, role),
         out => {
@@ -585,7 +586,7 @@ export function StoreProvider({ children }) {
         if (auth?.token && state.online && out) void performSync(out.specimens ? out : out.state); return out; },
       patientLookupRemote: async (specimenId, patientCode) => {
         try {
-          const r = await fetch('/api/patient-lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          const r = await fetch(apiUrl('/api/patient-lookup'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ specimen_id: specimenId, patient_code: patientCode }) });
           if (r.status === 404) return { notFound: true };
           if (!r.ok) return null;
@@ -595,6 +596,50 @@ export function StoreProvider({ children }) {
       quarantine: (id, reason) => run(() => D.quarantine(state, id, actor, role, reason),
         'Specimen quarantined for recollection. The failure stays permanently in the ledger.'),
       sync: () => performSync(state),
+      /** Courier-only projection refresh. Never throws offline; unknown server
+       *  projections inherit any richer local fields already known. */
+      refreshSpecimens: async () => {
+        if (!auth?.token) return { ok: false, reason: 'not signed in' };
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return { ok: false, reason: 'offline' };
+        try {
+          const resp = await fetch(apiUrl('/api/specimens'), {
+            headers: { Authorization: `Bearer ${auth.token}` }, signal: patientFetchSignal(),
+          });
+          if (!resp.ok) return { ok: false, reason: `HTTP ${resp.status}` };
+          const body = await resp.json().catch(() => null);
+          if (!Array.isArray(body?.specimens)) return { ok: false, reason: 'unexpected response' };
+          setState(s => {
+            const byId = new Map(s.specimens.map(x => [x.id, x]));
+            for (const r of body.specimens) {
+              if (!r?.specimen_id) continue;
+              const prev = byId.get(r.specimen_id) || {};
+              byId.set(r.specimen_id, {
+                ...prev,
+                id: r.specimen_id,
+                status: r.status || prev.status || 'COLLECTED',
+                assignedLab: r.assigned_lab || prev.assignedLab || 'District Lab',
+                phc: prev.phc || 'PHC',
+                patCode: prev.patCode || '',
+                testType: prev.testType || 'Laboratory study',
+                collectedAt: prev.collectedAt || r.updated_at || new Date().toISOString(),
+                dispatchedAt: r.dispatched_at || prev.dispatchedAt || null,
+                tempReadings: prev.tempReadings || [],
+                excursion: prev.excursion === true,
+                courier: prev.courier || null,
+                holder: prev.holder || null,
+                pendingOtpHash: prev.pendingOtpHash || null,
+                pendingOtpCounter: prev.pendingOtpCounter || null,
+                handoffStage: prev.handoffStage || 0,
+                ...(r.recollection_of ? { recollectionOf: r.recollection_of } : {}),
+              });
+            }
+            return { ...s, specimens: [...byId.values()] };
+          });
+          return { ok: true, count: body.specimens.length };
+        } catch (e) {
+          return { ok: false, reason: e?.message || 'offline' };
+        }
+      },
       tamper: () => run(() => D.simulateTamper(state),
         'A past RESULT_LOCKED event was silently edited (auditor simulation). Run “Verify chain” — it must now FAIL at that sequence number.'),
       qcAccept: (id) => run(() => D.qcAccept(state, id, actor, role), 'QC accepted — specimen released to testing. Result entry is now unlocked for the Lab Technician.'),

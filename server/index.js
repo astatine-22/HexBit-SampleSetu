@@ -15,7 +15,7 @@ import { notifyForEvents } from './notify.js';
 import { storePatientPII, getPatientPII, listPatientPII } from './privacy.js';
 import { buildFhirReport, recordAndDispatchExport } from './interop.js';
 import { verifyTotp, DELAY_REASONS } from '../src/lib/domain.js';
-import { signJwt, verifyJwt, verifyPassword, provisionDevice, hashPassword, normalizePhone, hashInviteCode, generateInviteCode, verifyTotpSecret } from './auth.js';
+import { signJwt, verifyJwt, verifyPassword, provisionDevice, hashPassword, normalizePhone, hashInviteCode, generateInviteCode, verifyTotpSecret, routeVerificationKeyHex } from './auth.js';
 import {
   assertProductionConfig, createRateLimiter, createTwoFaLockout, verifySmsWebhook,
   corsOrigins, isOriginAllowed, securityHeaders, MAX_BODY_BYTES,
@@ -221,6 +221,7 @@ export function createServer(pool, opts = {}) {
   const smsLimiter = opts.smsLimiter || createRateLimiter({ limit: 30, windowMs: 5 * 60_000, now: nowFn });
   const twoFa = opts.twoFaLockout || createTwoFaLockout({ now: nowFn });
   const env = opts.env || process.env;
+  const routeKeyHex = routeVerificationKeyHex(env);
 
   const clientIp = (req) => (String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket?.remoteAddress || 'unknown';
   const tooMany = (res, req, retryAfterSec, body) => sendJson(res, 429, body, req, { 'Retry-After': String(retryAfterSec) });
@@ -348,6 +349,7 @@ export function createServer(pool, opts = {}) {
           sendJson(res, 200, {
             initialized: true, user: publicUser(userRow), token: signJwt(userRow),
             device: { device_id: dev.device_id, secret_hex: dev.secret_hex },
+            route_key_hex: routeKeyHex,
           });
         } catch (e) {
           if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
@@ -405,6 +407,7 @@ export function createServer(pool, opts = {}) {
               status: 'APPROVED', user: publicUser(userRow), token: signJwt(userRow),
               device: { device_id: dev.device_id, secret_hex: dev.secret_hex },
               facility_id: facility_name, facility_type, facility_code,
+              route_key_hex: routeKeyHex,
             });
           } catch (e) {
             if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
@@ -486,6 +489,7 @@ export function createServer(pool, opts = {}) {
           device: { device_id: dev.device_id, secret_hex: dev.secret_hex },
           requires_2fa: requires2fa,
           totp_enrolled: Boolean(user.totp_2fa_secret),
+          route_key_hex: routeKeyHex,
         });
         return;
       }
@@ -559,6 +563,7 @@ export function createServer(pool, opts = {}) {
             device: { device_id: dev.device_id, secret_hex: dev.secret_hex },
             requires_2fa: inv.role === 'PATHOLOGIST',
             totp_setup_secret: totpSecret,
+            route_key_hex: routeKeyHex,
           });
         } catch {
           if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
@@ -640,7 +645,7 @@ export function createServer(pool, opts = {}) {
       if (req.method === 'GET' && url.pathname === '/api/auth/me') {
         const user = await userFromRequest(pool, req);
         if (!user) { sendJson(res, 401, { error: 'missing/invalid token' }); return; }
-        sendJson(res, 200, { user: publicUser(user) });
+        sendJson(res, 200, { user: publicUser(user), route_key_hex: routeKeyHex });
         return;
       }
 
@@ -719,6 +724,13 @@ export function createServer(pool, opts = {}) {
           if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
           sendJson(res, 500, { error: e.code === '23505' ? 'phone number already registered' : 'facility review failed' });
         } finally { try { client.release(); } catch {} }
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/devices/route-key') {
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid token' }); return; }
+        sendJson(res, 200, { route_key_hex: routeKeyHex });
         return;
       }
 

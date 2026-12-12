@@ -6,6 +6,8 @@ import { chromium } from 'playwright-core';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { validatePidCheck } from '../src/lib/domain.js';
+import { assessDispatchScan } from '../src/lib/codes.js';
+import { routeVerificationKeyHex } from '../server/auth.js';
 
 const EXE = '/home/astatine/.cache/ms-playwright/chromium-1254/chrome-linux64/chrome';
 // Dedicated port (4199) — never collide with dev/preview servers on 4173/5173.
@@ -64,6 +66,8 @@ try {
   check('desktop: portal header links + register action', await d.page.getByRole('link', { name: 'Track Sample' }).count() >= 1 && await d.page.getByRole('link', { name: 'Test Directory' }).count() >= 1 && await d.page.getByTestId('portal-register').count() === 1);
   check('desktop: old presentation sections removed', await d.page.locator('.lp-step,.lp-bento-card,.lp-marquee').count() === 0);
   check('desktop: catalog info strip shows tests + facilities', (await d.page.locator('.portal-info-strip').innerText()).includes('100') && (await d.page.locator('.portal-info-strip').innerText()).includes('8'));
+  await d.page.locator('[data-testid="portal-track-barcode"]').fill('BC-00408');
+  await d.page.locator('[data-testid="portal-track-code"]').fill('PAT-2214');
   await d.page.locator('[data-testid="portal-track-submit"]').click();
   await d.page.locator('[data-testid="portal-track-result"]').waitFor({ timeout: 10000 });
   check('desktop: Track Your Sample returns live result', /Authorised report found|No authorised report|No specimen/.test(await d.page.locator('[data-testid="portal-track-result"]').innerText()));
@@ -176,7 +180,6 @@ try {
   // Strict hydration: a signed-in role survives a real reload and opens the
   // role-scoped workspace (not the auth gate, not a default user).
   await page.reload({ waitUntil: 'networkidle' });
-  await page.getByTestId('portal-staff-signin').click();
   await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
   check('auth: signed-in role persists across page reload', (await page.locator('body').innerText()).includes('Asha Verma'));
   check('auth: hydration opens PHC collect workspace', await page.locator('[data-testid="patient-search"]').count() === 1);
@@ -313,8 +316,12 @@ try {
   check('flow: OTP1 issued (6 digits)', /^\d{6}$/.test(otp1), otp1);
   await clickRole('Courier');
   check('flow: role switch → courier actor', (await page.locator('body').innerText()).includes('Ravi Kumar'));
-  await page.waitForFunction(() => document.body.innerText.includes('demo-device-courier'), null, { timeout: 8000 }).catch(() => {});
-  check('stage8: demo sign-in shows account + device badge', (await page.locator('body').innerText()).includes('demo-device-courier'), 'offline fallback session expected when API is down');
+  await page.locator('[data-testid="courier-scan-workspace"]').waitFor({ timeout: 5000 });
+  const courierScanBox = await page.locator('[data-testid="courier-scan-primary"]').boundingBox();
+  check('stage6: courier lands on scan-first workspace with a primary scan action', await page.locator('[data-testid="courier-scan-primary"]').isVisible());
+  check('stage6: courier primary scan button is >= 52px tall', !!courierScanBox && courierScanBox.height >= 52, courierScanBox ? `height=${courierScanBox.height}` : 'missing');
+  await page.waitForFunction(() => (document.querySelector('[data-testid="device-bound-badge"]')?.getAttribute('title') || '').includes('demo-device-courier'), null, { timeout: 8000 }).catch(() => {});
+  check('stage8: demo sign-in shows account + device badge', (await page.locator('[data-testid="device-bound-badge"]').getAttribute('title') || '').includes('demo-device-courier'), 'offline fallback session expected when API is down');
   // Stage 4: paste-QR verification (payload from the rendered detail QR)
   const qrPayload = await page.evaluate(() => document.querySelector('.real-qr')?.dataset.payload);
   await page.locator('[data-testid="scan-qr-btn"]').click();
@@ -328,6 +335,24 @@ try {
   const otp2 = await issueOtp();
   await clickRole('Lab Technician');
   check('flow: role switch → lab tech actor', (await page.locator('body').innerText()).includes('Meena Joshi'));
+  const dispatchPacketPayload = await page.locator('[data-testid="specimen-dispatch-packet-qr"] .real-qr').getAttribute('data-payload');
+  const packetObj = JSON.parse(dispatchPacketPayload);
+  check('stage5: v:2 dispatch packet carries dispatcher, destination, tubes and temp band',
+    packetObj.v === 2 && !!packetObj.dsp && packetObj.to === 'District Lab' && Array.isArray(packetObj.ids) && packetObj.ids.includes('BC-00410') && !!packetObj.dt && !!packetObj.tmp,
+    JSON.stringify({ pkg: packetObj.pkg, dsp: packetObj.dsp, to: packetObj.to, ids: packetObj.ids, tmp: packetObj.tmp }));
+  const wrongDestination = assessDispatchScan(dispatchPacketPayload, { myFacility: 'Mission Hospital Lab', myRole: 'labtech', signKey: routeVerificationKeyHex(process.env) });
+  check('stage5: receiver refuses a packet addressed to another lab', wrongDestination.verdict === 'wrong-destination', wrongDestination.reason);
+  await page.locator('[data-testid="scan-qr-btn"]').click();
+  await page.locator('[data-testid="qr-paste-input"]').fill(dispatchPacketPayload);
+  await page.locator('[data-testid="qr-paste-verify"]').click();
+  await page.locator('[data-testid="packet-verification-card"]').waitFor({ timeout: 5000 });
+  check('stage5: packet verification card shows destination match + expected tubes',
+    (await page.locator('[data-testid="packet-verification-card"]').innerText()).includes('destination match')
+    && (await page.locator('[data-testid="packet-verification-card"]').innerText()).includes('BC-00410'));
+  await page.locator('[data-testid="packet-tube-input"]').fill('BC-00410');
+  await page.locator('[data-testid="packet-confirm-tube"]').click();
+  await page.locator('[data-testid="specimen-packet-card"]').waitFor({ timeout: 5000 });
+  check('stage5: confirmed packet metadata surfaces in SpecimenDetail', (await page.locator('[data-testid="specimen-packet-card"]').innerText()).includes('Elapsed transit'));
   await acceptOtp(otp2);
   await page.locator('.action-box', { hasText: 'Lab QC' }).waitFor({ timeout: 5000 });
   check('flow: lab receipt reaches QC gate', (await page.locator('body').innerText()).includes('QC accept'));
@@ -379,10 +404,8 @@ try {
   }, null, { timeout: 10000 });
   await d.ctx.setOffline(true);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  try { await page.getByTestId('portal-staff-signin').waitFor({ timeout: 10000 }); }
-  catch { await page.reload({ waitUntil: 'domcontentloaded' }); await page.getByTestId('portal-staff-signin').waitFor({ timeout: 10000 }); }
-  await page.getByTestId('portal-staff-signin').click();
-  await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
+  try { await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 }); }
+  catch { await page.reload({ waitUntil: 'domcontentloaded' }); await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 }); }
   check('offline: app reloads with network OFF (SW cache)', (await page.locator('body').innerText()).includes('Judge Demo Guide'));
   // Role-scoped hydration lands PHC staff on Collect; open the custody tab explicitly.
   await page.locator('.tab', { hasText: 'Specimens' }).click();
@@ -402,7 +425,6 @@ try {
   check('offline: no new console/page errors while offline', d.errors.length === errsBeforeOffline, d.errors.slice(errsBeforeOffline).join(' | '));
   await d.ctx.setOffline(false);
   await page.reload({ waitUntil: 'networkidle' });
-  await page.getByTestId('portal-staff-signin').click();
   await page.locator('[data-testid="signed-in-bar"]').waitFor({ timeout: 10000 });
   await page.locator('.tab', { hasText: 'Specimens' }).click();
   await page.waitForTimeout(150);
@@ -527,6 +549,14 @@ try {
   const mov4 = await overflow(m.page);
   check('mobile: no horizontal overflow (handout slip)', mov4.sw <= mov4.iw + 1, `scrollWidth=${mov4.sw} innerWidth=${mov4.iw}`);
   await m.page.locator('[data-testid="handout-close"]').click();
+  // Stage 6: scan-first courier workspace at 390px.
+  await m.page.locator('[data-testid="demo-drawer-toggle"]').click();
+  await m.page.locator('.role-btn', { hasText: 'Courier' }).first().click();
+  await m.page.locator('[data-testid="courier-scan-workspace"]').waitFor({ timeout: 5000 });
+  const mCourierBox = await m.page.locator('[data-testid="courier-scan-primary"]').boundingBox();
+  check('mobile courier: primary scan action visible and >= 52px', await m.page.locator('[data-testid="courier-scan-primary"]').isVisible() && !!mCourierBox && mCourierBox.height >= 52, mCourierBox ? `height=${mCourierBox.height}` : 'missing');
+  const mov5 = await overflow(m.page);
+  check('mobile courier: no horizontal overflow (scan workspace)', mov5.sw <= mov5.iw + 1, `scrollWidth=${mov5.sw} innerWidth=${mov5.iw}`);
   await m.page.screenshot({ path: '/tmp/opencode/ts-mobile-dashboard.png' });
   check('mobile: hero+dashboard reached with zero errors', m.errors.length === 0, m.errors.join(' | '));
 

@@ -30,7 +30,7 @@ function TrackResult({ out }) {
 
 export default function Landing({ goDemo }) {
   const S = useStore();
-  const [pv, setPv] = useState({ id: 'BC-00408', code: 'PAT-2214' });
+  const [pv, setPv] = useState({ id: '', code: '' });
   const [pvOut, setPvOut] = useState(null);
   const [pvBusy, setPvBusy] = useState(false);
   const tests = referenceCatalog.tests || [];
@@ -94,9 +94,12 @@ export default function Landing({ goDemo }) {
               <p>Enter the barcode on the tube and the patient token. No password is needed.</p>
             </div>
             <label className="field"><span>Specimen barcode</span>
-              <input data-testid="portal-track-barcode" value={pv.id} onChange={e => setPv({ ...pv, id:e.target.value })} placeholder="BC-00408" required /></label>
+              <input data-testid="portal-track-barcode" value={pv.id} onChange={e => setPv({ ...pv, id:e.target.value })} placeholder="e.g. BC-00408" required /></label>
             <label className="field"><span>Patient token</span>
-              <input data-testid="portal-track-code" value={pv.code} onChange={e => setPv({ ...pv, code:e.target.value })} placeholder="PAT-2214" required /></label>
+              <input data-testid="portal-track-code" value={pv.code} onChange={e => setPv({ ...pv, code:e.target.value })} placeholder="e.g. PAT-2214" required /></label>
+            <div className="portal-track-steps" aria-hidden="true">
+              <span>1. Collect</span><span>→</span><span>2. Custody Handoff</span><span>→</span><span>3. Lab Report</span>
+            </div>
             <button className="btn btn-teal" type="submit" data-testid="portal-track-submit" disabled={pvBusy}>{pvBusy ? 'Checking…' : 'Check status'}</button>
             <TrackResult out={pvOut} />
           </form>
@@ -116,12 +119,13 @@ export default function Landing({ goDemo }) {
           <div className="portal-test-grid">
             {examples.map(t => {
               const w = D.tempWindowFor(t.test_id);
+              const tempLabel = w.minC < 0 || w.maxC < 0 ? `${w.minC} to ${w.maxC}°C` : `${w.minC}–${w.maxC}°C`;
               return (
                 <article className="portal-test-card" key={t.test_id}>
-                  <span className="small muted">{t.discipline} · {t.specimen_type}</span>
+                  <span className="portal-test-category">{t.discipline} · {t.specimen_type}</span>
                   <h3>{t.test_name}</h3>
                   <div className="portal-test-meta">
-                    <span>{w.minC}–{w.maxC}°C</span>
+                    <span>{tempLabel}</span>
                     <span>{w.doNotRefrigerate ? 'Do not refrigerate' : w.allowColdBox ? 'Cold box suitable' : 'Controlled transport'}</span>
                   </div>
                 </article>

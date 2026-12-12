@@ -8,6 +8,13 @@ export const JWT_TTL_SEC = 8 * 3600;
 export const INVITE_TTL_HOURS = 48;
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
+/** Shared cross-device route-verification key (64 hex). Derived deterministically
+ *  from the server secret; never exposes a device's private signing secret. */
+export function routeVerificationKeyHex(env = process.env) {
+  const secret = env.ROUTE_KEY_SECRET || env.JWT_SECRET || JWT_SECRET;
+  return createHmac('sha256', secret).update('sample_setu.route-verification.v1').digest('hex');
+}
+
 export function hashPassword(password) {
   const salt = randomBytes(16);
   return `${salt.toString('hex')}:${scryptSync(password, salt, 64).toString('hex')}`;

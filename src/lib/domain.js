@@ -517,7 +517,7 @@ export function verifyTotp(specimenId, stage, codeInput, timeMs = Date.now()) {
   return 'wrong';
 }
 
-export function acceptHandoff(stateIn, id, otpInput, actor, role) {
+export function acceptHandoff(stateIn, id, otpInput, actor, role, packet = null) {
   const state = clone(stateIn);
   const s = getSpecimen(state, id);
   const stage = s.handoffStage;
@@ -534,11 +534,27 @@ export function acceptHandoff(stateIn, id, otpInput, actor, role) {
       : 'OTP does not match. Handoff refused and the attempt was written to the ledger.'); e.state = state; throw e;
   }
   s.pendingOtpHash = null; s.pendingOtpCounter = null;
+  const pkg = packet && typeof packet === 'object' ? {
+    pkg: packet.pkg || null,
+    dispatchTs: packet.dispatchTs || null,
+    receivedAt: packet.receivedAt || null,
+    elapsedHours: Number.isFinite(Number(packet.elapsedHours)) ? Number(packet.elapsedHours) : null,
+    checkedTubes: Array.isArray(packet.checkedTubes) ? packet.checkedTubes.map(t => String(t).toUpperCase()) : [],
+    missingTubes: Array.isArray(packet.missingTubes) ? packet.missingTubes.map(t => String(t).toUpperCase()) : [],
+  } : null;
+  const packetNote = pkg && (pkg.pkg || pkg.dispatchTs || pkg.receivedAt)
+    ? ` · packet ${pkg.pkg || '(unknown)'}`
+      + `${pkg.dispatchTs ? ` · dispatched ${pkg.dispatchTs}` : ''}`
+      + `${pkg.receivedAt ? ` · received ${pkg.receivedAt}` : ''}`
+      + `${pkg.elapsedHours !== null ? ` · transit ${pkg.elapsedHours.toFixed(1)}h` : ''}`
+      + `${pkg.checkedTubes.length ? ` · tubes ${pkg.checkedTubes.join(',')}` : ''}`
+      + `${pkg.missingTubes.length ? ` · MISSING ${pkg.missingTubes.join(',')}` : ''}`
+    : '';
   const tsNow = new Date().toISOString();
-  if (stage === 1) { s.status = 'WITH_COURIER'; s.courier = actor; s.holder = actor; s.handoffStage = 0; s.dispatchedAt = tsNow;
-    appendEvent(state, { specimenId: id, type: 'HANDOFF_TO_COURIER', actor, role, payload: `2-party TOTP handoff verified · dispatched, now with ${actor} · → ${s.assignedLab}` }); }
-  else { s.status = 'RECEIVED'; s.receivedBy = actor; s.holder = actor; s.handoffStage = 0; s.receivedAt = tsNow;
-    appendEvent(state, { specimenId: id, type: 'RECEIVED_AT_LAB', actor, role, payload: `Lab receipt verified (TOTP) · received by ${actor} at ${s.assignedLab}` }); }
+  if (stage === 1) { s.status = 'WITH_COURIER'; s.courier = actor; s.holder = actor; s.handoffStage = 0; s.dispatchedAt = tsNow; s.packet = pkg;
+    appendEvent(state, { specimenId: id, type: 'HANDOFF_TO_COURIER', actor, role, payload: `2-party TOTP handoff verified · dispatched, now with ${actor} · → ${s.assignedLab}${packetNote}` }); }
+  else { s.status = 'RECEIVED'; s.receivedBy = actor; s.holder = actor; s.handoffStage = 0; s.receivedAt = tsNow; s.packet = pkg;
+    appendEvent(state, { specimenId: id, type: 'RECEIVED_AT_LAB', actor, role, payload: `Lab receipt verified (TOTP) · received by ${actor} at ${s.assignedLab}${packetNote}` }); }
   return state;
 }
 

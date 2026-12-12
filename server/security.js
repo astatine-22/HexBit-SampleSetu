@@ -138,7 +138,12 @@ export function signSmsWebhook(secret, rawBody) {
 }
 
 /* ---------------- CORS allowlist ---------------- */
-export const DEV_CORS_ORIGINS = ['http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1:4173', 'http://127.0.0.1:4199'];
+export const DEV_CORS_ORIGINS = [
+  'http://127.0.0.1:5173', 'http://localhost:5173',
+  'http://127.0.0.1:4173', 'http://127.0.0.1:4199',
+  // Capacitor Android WebView origins.
+  'https://localhost', 'capacitor://localhost',
+];
 export function corsOrigins(env = process.env) {
   const list = (env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
   return list.length ? list : DEV_CORS_ORIGINS;

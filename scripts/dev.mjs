@@ -2,6 +2,7 @@
 // and runs the API server (8787) alongside Vite (5173) with clean shutdown.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPool } from '../server/index.js';
@@ -27,18 +28,32 @@ async function prepareDatabase() {
 
 await prepareDatabase();
 
+// LAN-visible API for physical Android phones on the same Wi-Fi. The
+// standalone `node server/index.js` keeps its safe 127.0.0.1 default.
+function lanAddresses() {
+  return Object.values(os.networkInterfaces())
+    .flat()
+    .filter(Boolean)
+    .filter(i => i.family === 'IPv4' && !i.internal)
+    .map(i => i.address);
+}
+const serverEnv = {
+  ...process.env,
+  HOST: process.env.HOST ?? '0.0.0.0',
+  // Local dev runner: registration should demo the immediate account-created
+  // popup. Standalone/production `node server/index.js` keeps the secure false default.
+  AUTO_APPROVE_FACILITIES: process.env.AUTO_APPROVE_FACILITIES ?? 'true',
+};
+for (const ip of lanAddresses()) {
+  console.log(`[dev] Android Server URL: http://${ip}:8787`);
+}
+
 const viteBin = path.join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
 const viteCmd = existsSync(viteBin) ? process.execPath : 'npx';
 const viteArgs = existsSync(viteBin)
   ? [viteBin, '--host', '127.0.0.1']
   : ['vite', '--host', '127.0.0.1'];
 
-const serverEnv = {
-  ...process.env,
-  // Local dev runner: registration should demo the immediate account-created
-  // popup. Standalone/production `node server/index.js` keeps the secure false default.
-  AUTO_APPROVE_FACILITIES: process.env.AUTO_APPROVE_FACILITIES ?? 'true',
-};
 const children = [
   spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], { cwd: ROOT, stdio: 'inherit', env: serverEnv }),
   spawn(viteCmd, viteArgs, { cwd: ROOT, stdio: 'inherit' }),

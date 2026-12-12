@@ -116,6 +116,96 @@ export function assessQrPayload(text, { specimenId = null, stage = null, nowMs =
   return { ok: true, verdict: 'ok', reason: `QR verified: ${p.id} · stage ${p.st} · signature valid · counter fresh`, payload: p };
 }
 
+/* ----- v:2 dispatch / batch packet QR (no TOTP-expiry; transit window) -----
+   TS2|pkg|ids,...|Sstage|dispatcher|from|to|dispatch-ts|temp-band|prev-hash
+   Signed with the same shared route key, so sender and receiver devices can
+   verify offline. The packet intentionally carries zero patient identity and
+   zero test/diagnosis names — only barcodes, facilities and packet metadata. */
+function dispatchCanonical(p) {
+  return ['TS2', p.pkg, (p.ids || []).join(','), `S${p.st}`, p.dsp, p.from, p.to, p.dt, p.tmp, String(p.prev || '').slice(0, 16)].join('|');
+}
+/** QR byte-mode is not UTF-8 safe in the bundled encoder. Normalise every
+ *  signed packet field to printable ASCII so scanning never yields mangled JSON. */
+const qrAscii = value => String(value ?? '')
+  .replace(/[\u2013\u2014\u2212]/g, '-')   // en/em dash, minus
+  .replace(/\u00b0/g, '')                  // degree sign (2–8°C → 2-8C)
+  .replace(/[\u2018\u2019]/g, "'")
+  .replace(/[\u201c\u201d]/g, '"')
+  .replace(/\u00a0/g, ' ')
+  .replace(/[^\x20-\x7e]/g, '?');
+export function dispatchQrPayloadFor({
+  pkgId, ids = [], stage = 1, dispatcher, fromFacility, toLab,
+  expectedCourier = null, dispatchTs = new Date().toISOString(), tempBand = '2-8C',
+  prevHash = '', signKey = null,
+}) {
+  const cleanIds = (Array.isArray(ids) ? ids : [ids]).map(id => qrAscii(id).trim().toUpperCase()).filter(Boolean);
+  const base = {
+    v: 2,
+    pkg: qrAscii(pkgId || cleanIds[0] || ''),
+    ids: cleanIds,
+    st: stage,
+    dsp: qrAscii(dispatcher).trim(),
+    from: qrAscii(fromFacility).trim(),
+    to: qrAscii(toLab).trim(),
+    cur: expectedCourier ? qrAscii(expectedCourier).trim() : null,
+    dt: qrAscii(dispatchTs),
+    tmp: qrAscii(tempBand || '2-8C'),
+    prev: qrAscii(prevHash).slice(0, 16),
+  };
+  base.sig = qrSign(dispatchCanonical(base), signKey);
+  return JSON.stringify(base);
+}
+export function verifyDispatchQr(text, signKey = null) {
+  let o;
+  try { o = JSON.parse(text); } catch { return { ok: false, reason: 'not a sample_setu QR payload' }; }
+  if (o?.v === 1) {
+    const legacy = verifyQrPayload(text, signKey);
+    return legacy.ok ? { ok: true, version: 1, legacy: true, payload: legacy.payload } : legacy;
+  }
+  if (o?.v !== 2) return { ok: false, reason: 'missing/invalid dispatch packet version' };
+  if (!Array.isArray(o.ids) || !o.ids.length) return { ok: false, reason: 'dispatch packet has no specimen ids' };
+  if (!o.dt || !o.from || !o.to || !o.sig) return { ok: false, reason: 'missing/invalid dispatch packet fields' };
+  const canonical = dispatchCanonical({ ...o, ids: o.ids.map(id => String(id).toUpperCase()) });
+  // Dispatch packets use the shared route key so sender and receiver devices
+  // verify each other offline; accept an explicit key first, then fall back.
+  const matches = key => qrSign(canonical, key) === o.sig;
+  return matches(signKey) || (signKey && matches(null))
+    ? { ok: true, version: 2, payload: o }
+    : { ok: false, reason: 'signature mismatch — dispatch packet was not issued by a sample_setu device' };
+}
+const isLabRole = role => /^(labtech|pathologist|LAB_TECH|PATHOLOGIST)$/i.test(String(role || ''));
+const sameFacility = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+export function assessDispatchScan(text, {
+  myFacility = null, myRole = null, expectedStage = null,
+  scannedTubeId = null, nowMs = Date.now(), signKey = null,
+} = {}) {
+  const v = verifyDispatchQr(text, signKey);
+  if (!v.ok) return { ok: false, verdict: 'bad-signature', reason: v.reason };
+  if (v.legacy) {
+    // Legacy v:1 handoff QR: preserve the original TOTP-freshness semantics.
+    const legacy = assessQrPayload(text, { specimenId: scannedTubeId || null, stage: expectedStage, nowMs, signKey });
+    return legacy.ok ? { ...legacy, version: 1 } : { ...legacy, version: 1 };
+  }
+  const p = v.payload;
+  if (expectedStage !== null && Number(expectedStage) !== Number(p.st))
+    return { ok: false, verdict: 'wrong-stage', reason: `Packet is for dispatch stage ${p.st}, but this acceptance is stage ${expectedStage}.`, payload: p };
+  if (isLabRole(myRole) && myFacility && !sameFacility(p.to, myFacility))
+    return { ok: false, verdict: 'wrong-destination', reason: `Wrong destination: packet is addressed to ${p.to}, not ${myFacility}.`, payload: p };
+  if (scannedTubeId) {
+    const tube = String(scannedTubeId).trim().toUpperCase();
+    if (!p.ids.map(id => String(id).toUpperCase()).includes(tube))
+      return { ok: false, verdict: 'wrong-tube', reason: `Tube ${scannedTubeId} is not listed in packet ${p.pkg}.`, payload: p };
+  }
+  const dispatchMs = Date.parse(p.dt);
+  const elapsedHours = Number.isFinite(dispatchMs) ? Math.max(0, (nowMs - dispatchMs) / 3.6e6) : 0;
+  const receivedAt = new Date(nowMs).toISOString();
+  const tubeNote = scannedTubeId ? ` · tube ${String(scannedTubeId).toUpperCase()} confirmed` : '';
+  return {
+    ok: true, verdict: 'ok', version: 2, receivedAt, elapsedHours, payload: p,
+    reason: `Packet ${p.pkg} verified · ${p.ids.length} tube(s) · ${p.from} → ${p.to} · transit ${elapsedHours.toFixed(1)}h${tubeNote}`,
+  };
+}
+
 /** Real QR module matrix for a payload string. EC level M, auto version. */
 export function qrMatrix(payload) {
   const qr = qrcode(0, 'M');

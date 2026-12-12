@@ -5,9 +5,10 @@ import assert from 'node:assert/strict';
 import * as D from '../src/lib/domain.js';
 import { syncBatch } from '../server/sync.js';
 import { createPool, createServer } from '../server/index.js';
+import { createRateLimiter } from '../server/security.js';
 import { seedUsers, DEMO_PASSWORD } from '../server/seed.js';
 import { verifyJwt } from '../server/auth.js';
-import { signEventCanonical } from '../src/lib/codes.js';
+import { signEventCanonical, dispatchQrPayloadFor, assessDispatchScan } from '../src/lib/codes.js';
 import { hexToBytes } from '../src/lib/sha256.js';
 import { ensureTestDb, testDbUrl } from './_db.js';
 
@@ -20,7 +21,7 @@ before(async () => {
   try { await pool.query('SELECT 1'); dbOk = true; } catch (e) { console.log(`# auth-rbac tests SKIPPED: ${e.message}`); }
   if (dbOk) {
     await seedUsers(pool);
-    server = createServer(pool);
+    server = createServer(pool, { loginLimiter: createRateLimiter({ limit: 1000, windowMs: 60_000 }) });
     await new Promise(r => server.listen(0, '127.0.0.1', r));
     base = `http://127.0.0.1:${server.address().port}`;
   }
@@ -90,6 +91,37 @@ test('login issues valid JWT + unique per-device secret; wrong password 401; /me
   assert.equal((await me.json()).user.role, 'PATHOLOGIST');
   const meAnon = await fetch(`${base}/api/auth/me`);
   assert.equal(meAnon.status, 401);
+});
+
+test('route verification key: shared 64-hex from login, /api/devices/route-key auth, cross-device v:2 verification', async (t) => {
+  if (!await reset(t)) return;
+  const phc = await login('asha.verma@dharampur.sample-setu', 'dev-route-phc');
+  const courier = await login('ravi.kumar@sample-setu', 'dev-route-courier');
+  assert.equal(phc.status, 200);
+  assert.equal(courier.status, 200);
+  assert.match(phc.body.route_key_hex, /^[0-9a-f]{64}$/);
+  assert.equal(phc.body.route_key_hex, courier.body.route_key_hex, 'shared route key must match across devices');
+
+  const anon = await fetch(`${base}/api/devices/route-key`);
+  assert.equal(anon.status, 401);
+  const rk = await fetch(`${base}/api/devices/route-key`, { headers: { Authorization: `Bearer ${phc.body.token}` } });
+  assert.equal(rk.status, 200);
+  const rkBody = await rk.json();
+  assert.equal(rkBody.route_key_hex, phc.body.route_key_hex);
+
+  const me = await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${phc.body.token}` } });
+  assert.equal(me.status, 200);
+  assert.equal((await me.json()).route_key_hex, phc.body.route_key_hex, '/me hydrates the route key');
+
+  const text = dispatchQrPayloadFor({
+    pkgId: 'PKG-9001', ids: ['BC-00410', 'BC-00411'], dispatcher: 'Asha Verma',
+    fromFacility: 'Dharampur CHC', toLab: 'District Lab', signKey: phc.body.route_key_hex,
+  });
+  const onSecondDevice = assessDispatchScan(text, { myFacility: 'District Lab', myRole: 'labtech', signKey: courier.body.route_key_hex });
+  assert.equal(onSecondDevice.ok, true, onSecondDevice.reason);
+  const wrongKey = assessDispatchScan(text, { myFacility: 'District Lab', myRole: 'labtech', signKey: 'ff'.repeat(32) });
+  assert.equal(wrongKey.ok, false);
+  assert.equal(wrongKey.verdict, 'bad-signature');
 });
 
 test('RBAC: cross-role and wrong-facility events get 403', async (t) => {
