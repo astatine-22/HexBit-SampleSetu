@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import { StoreProvider, useStore } from './lib/store.jsx';
+import { LanguageProvider } from './lib/i18n.jsx';
 import Landing from './components/Landing.jsx';
 import Dashboard from './components/Dashboard.jsx';
 import AuthScreen from './components/AuthScreen.jsx';
+import ChatbotWidget from './components/ChatbotWidget.jsx';
 
 function EntryGate({ goHome, initialMode }) {
   const { auth } = useStore();
@@ -27,8 +29,11 @@ function AppShell() {
 
 export default function App() {
   return (
-    <StoreProvider>
-      <AppShell />
-    </StoreProvider>
+    <LanguageProvider>
+      <StoreProvider>
+        <AppShell />
+        <ChatbotWidget />
+      </StoreProvider>
+    </LanguageProvider>
   );
 }

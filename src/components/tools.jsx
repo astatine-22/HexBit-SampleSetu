@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import { BarcodeScanner, BarcodeFormat } from '@capacitor-mlkit/barcode-scanning';
 import { RealBarcode } from './art.jsx';
 import { assessDispatchScan } from '../lib/codes.js';
+import { useI18n, useDateFmt } from '../lib/i18n.jsx';
 import * as D from '../lib/domain.js';
 
 /* ============ Scanner modal: camera (BarcodeDetector/jsQR) + paste payload ============ */
@@ -43,6 +44,7 @@ export function playScanFeedback(ok = true) {
 }
 
 export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey = null, myFacility = null, myRole = null, expectedSpecimenId = null, labReceipt = false }) {
+  const { t, locale } = useI18n();
   const [paste, setPaste] = useState('');
   const [error, setError] = useState('');
   const [camError, setCamError] = useState('');
@@ -63,7 +65,7 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
 
   const stopCam = () => {
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
-    if (streamRef.current) { streamRef.current.getTracks().forEach(t => t.stop()); streamRef.current = null; }
+    if (streamRef.current) { streamRef.current.getTracks().forEach(tk => tk.stop()); streamRef.current = null; }
     setCamOn(false); setCamTorch(false); setTorchSupported(false);
   };
   useEffect(() => {
@@ -241,7 +243,7 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
         } catch { /* transient frame errors ignored */ }
       }, 250);
     } catch (e) {
-      setCamError(`Camera unavailable (${e?.name || 'error'}). Paste the decoded payload below instead — verification is identical and fully offline.`);
+      setCamError(t('tools.scan.cameraUnavailable', { name: e?.name || t('tools.scan.errorWord') }));
     }
   };
 
@@ -306,41 +308,41 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
       <video ref={videoRef} playsInline muted style={{ width: '100%', maxHeight: 260, background: '#0F172A', borderRadius: 10, display: camOn ? 'block' : 'none' }} />
       {camError && <div className="msg err">{camError}</div>}
       {!camOn
-        ? <button className="btn btn-teal btn-sm" onClick={startCam}>{packet ? '📷 Scan tube barcode' : '📷 Start QR scan'}</button>
-        : <button className="btn btn-outline btn-sm" onClick={stopCam}>Stop camera</button>}
+        ? <button className="btn btn-teal btn-sm" onClick={startCam}>{packet ? t('tools.scan.packet.scanTube') : t('tools.scan.packet.startScan')}</button>
+        : <button className="btn btn-outline btn-sm" onClick={stopCam}>{t('tools.scan.stopCamera')}</button>}
       {camOn && torchSupported && (
         <button className="btn btn-outline btn-sm" data-testid="camera-torch-btn" style={{marginLeft:8}} onClick={toggleTorch}>
-          {camTorch ? '🔆 Torch on' : '🔅 Torch'}
+          {camTorch ? t('tools.scan.packet.torchOn') : t('tools.scan.packet.torch')}
         </button>
       )}
-      <span className="small muted" style={{ marginLeft: 10 }}>{packet ? 'Point at the printed BC-… tube Code-128 barcode.' : 'Point at the signed dispatch-packet QR — not the tube barcode.'}</span>
+      <span className="small muted" style={{ marginLeft: 10 }}>{packet ? t('tools.scan.packet.pointTube') : t('tools.scan.packet.pointPacket')}</span>
     </div>
   );
 
   const pasteBlock = (
     <details className="scanner-paste-fallback" open={!Capacitor.isNativePlatform()} style={{ marginTop: 14 }}>
-      <summary className="small muted">Manual JSON paste fallback</summary>
-      <label className="field" style={{ marginTop: 8 }}><span>Paste decoded QR payload (from any scanner app)</span>
+      <summary className="small muted">{t('tools.scan.packet.pasteSummary')}</summary>
+      <label className="field" style={{ marginTop: 8 }}><span>{t('tools.scan.pasteLabel')}</span>
         <textarea data-testid="qr-paste-input" rows={3} value={paste} onChange={e => setPaste(e.target.value)}
           placeholder='{"v":2,"pkg":"PKG-…","ids":["BC-…"],"to":"District Lab",…,"sig":"…"}' /></label>
-      <button className="btn btn-teal" data-testid="qr-paste-verify" onClick={verifyPaste}>Verify payload locally</button>
+      <button className="btn btn-teal" data-testid="qr-paste-verify" onClick={verifyPaste}>{t('tools.scan.verifyLocally')}</button>
     </details>
   );
 
   if (!open) return null;
   return (
-    <div className="modal-backdrop" role="dialog" aria-label="Scan QR or paste payload">
+    <div className="modal-backdrop" role="dialog" aria-label={t('tools.scan.aria')}>
       <div className="modal-card">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <h3 style={{ margin: 0 }}>Scan Dispatch Packet</h3>
-          <span className="small muted">{expectedStage ? `Stage ${expectedStage} handoff` : 'Offline packet check'}</span>
-          <button className="btn btn-outline btn-sm" style={{ marginLeft: 'auto' }} onClick={() => { stopCam(); onClose(); }}>Close</button>
+          <h3 style={{ margin: 0 }}>{t('tools.scan.packet.title')}</h3>
+          <span className="small muted">{expectedStage ? t('tools.scan.packet.stage', { stage: expectedStage }) : t('tools.scan.packet.offline')}</span>
+          <button className="btn btn-outline btn-sm" style={{ marginLeft: 'auto' }} onClick={() => { stopCam(); onClose(); }}>{t('common.close')}</button>
         </div>
         {preferPaste ? (
           <>
             {pasteBlock}
             <details className="scanner-camera-optional" style={{ marginTop: 12 }}>
-              <summary className="small muted">Camera scan (optional)</summary>
+              <summary className="small muted">{t('tools.scan.packet.cameraOptional')}</summary>
               {cameraBlock}
             </details>
           </>
@@ -354,59 +356,59 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
         {packet && (
           <div className="packet-verify-card" data-testid="packet-verification-card" style={{ border: '1px solid #a7f3d0', background: '#f4faf8', borderRadius: 10, padding: '12px 14px', marginTop: 12 }}>
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-              <strong>Dispatch Packet {packet.payload.pkg}</strong>
-              <span className="status AUTHORISED" style={{ padding: '5px 10px' }}>✓ Verified</span>
+              <strong>{t('tools.scan.packet.cardTitle', { pkg: packet.payload.pkg })}</strong>
+              <span className="status AUTHORISED" style={{ padding: '5px 10px' }}>{t('tools.scan.packet.verified')}</span>
               {destinationMatches !== null ? (
                 <span className={`status ${destinationMatches ? 'AUTHORISED' : 'REJECTED'}`} style={{ padding: '5px 10px' }} data-testid="packet-destination-badge">
-                  {destinationMatches ? '✓ destination match' : '✗ wrong destination'}
+                  {destinationMatches ? t('tools.scan.packet.destMatch') : t('tools.scan.packet.destWrong')}
                 </span>
               ) : (
-                <span className="status AUTHORISED" style={{ padding: '5px 10px' }} data-testid="packet-destination-pill">→ Deliver to: {packet.payload.to}</span>
+                <span className="status AUTHORISED" style={{ padding: '5px 10px' }} data-testid="packet-destination-pill">{t('tools.scan.packet.deliverTo', { to: packet.payload.to })}</span>
               )}
             </div>
             <div className="packet-steps" data-testid="packet-steps" style={{display:'flex',gap:6,flexWrap:'wrap',alignItems:'center',marginTop:8,fontSize:11.5,fontWeight:700}}>
-              <span className="status AUTHORISED" style={{padding:'3px 8px'}}>Step 1 ✓ QR Verified</span>
+              <span className="status AUTHORISED" style={{padding:'3px 8px'}}>{t('tools.scan.packet.step1')}</span>
               <span className="muted">→</span>
-              <span className={`status ${allMatched ? 'AUTHORISED' : 'COLLECTED'}`} style={{padding:'3px 8px'}}>Step 2 Match Tube Barcode (BC-…)</span>
+              <span className={`status ${allMatched ? 'AUTHORISED' : 'COLLECTED'}`} style={{padding:'3px 8px'}}>{t('tools.scan.packet.step2')}</span>
             </div>
             <div className="small" style={{ marginTop: 8, lineHeight: 1.6 }}>
-              <div><strong>Dispatcher:</strong> {packet.payload.dsp} <span className="muted">({packet.payload.from})</span></div>
-              <div><strong>Dispatched:</strong> {new Date(packet.payload.dt).toLocaleString()}</div>
-              <div><strong>Received:</strong> {new Date(packet.receivedAt).toLocaleString()} · <strong>Elapsed transit:</strong> <span style={{ whiteSpace: 'nowrap' }}>{fmtTransit(packet.elapsedHours)}</span></div>
-              <div><strong>Destination:</strong> {packet.payload.to}</div>
-              <div><strong>Handling Rule:</strong>{' '}
+              <div><strong>{t('tools.scan.packet.dispatcher')}:</strong> {packet.payload.dsp} <span className="muted">({packet.payload.from})</span></div>
+              <div><strong>{t('tools.scan.packet.dispatched')}:</strong> {new Date(packet.payload.dt).toLocaleString(locale)}</div>
+              <div><strong>{t('tools.scan.packet.received')}:</strong> {new Date(packet.receivedAt).toLocaleString(locale)} · <strong>{t('tools.scan.packet.elapsed')}:</strong> <span style={{ whiteSpace: 'nowrap' }}>{fmtTransit(packet.elapsedHours)}</span></div>
+              <div><strong>{t('tools.scan.packet.destination')}:</strong> {packet.payload.to}</div>
+              <div><strong>{t('tools.scan.packet.handlingRule')}:</strong>{' '}
                 <span className={`status ${/do not refrigerate|ambient/i.test(packet.payload.tmp) ? 'QUARANTINED' : 'RECEIVED'}`} style={{ padding: '3px 8px' }} data-testid="packet-handling-rule">
                   {prettyTempBand(packet.payload.tmp)}
                 </span>
               </div>
-              <div><strong>Expected tubes:</strong> {packet.payload.ids.map(id => {
+              <div><strong>{t('tools.scan.packet.expectedTubes')}:</strong> {packet.payload.ids.map(id => {
                 const matched = checkedTubes.includes(String(id).toUpperCase());
                 return <span key={id} className="hash-mono" style={{ marginRight: 8, color: matched ? '#0f766e' : undefined }}>{matched ? '✓' : '○'} {id}</span>;
               })}</div>
-              <div data-testid="packet-tube-progress"><strong>Matched {checkedTubes.length} / {packet.payload.ids.length} tubes</strong>{checkedTubes.length === packet.payload.ids.length ? ` — All ${packet.payload.ids.length} matched` : ''}</div>
+              <div data-testid="packet-tube-progress"><strong>{t('tools.scan.packet.matched', { done: checkedTubes.length, total: packet.payload.ids.length })}</strong>{checkedTubes.length === packet.payload.ids.length ? ` — ${t('tools.scan.packet.allMatched', { total: packet.payload.ids.length })}` : ''}</div>
             </div>
             <div className="inline-form" style={{ marginTop: 10, alignItems: 'flex-end' }}>
-              <label className="field" style={{ margin: 0, flex: 1, minWidth: 170 }}><span>Confirm physical tube 1D barcode (BC-…)</span>
+              <label className="field" style={{ margin: 0, flex: 1, minWidth: 170 }}><span>{t('tools.scan.packet.confirmTubeLabel')}</span>
                 <input data-testid="packet-tube-input" value={tubeScan} onChange={e => setTubeScan(e.target.value.toUpperCase())} placeholder={packet.payload.ids[0] || 'BC-...'}
                   onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); recordTube(); } }} /></label>
-              <button className="btn btn-outline btn-sm" type="button" data-testid="packet-check-tube" onClick={() => recordTube()}>Check tube</button>
+              <button className="btn btn-outline btn-sm" type="button" data-testid="packet-check-tube" onClick={() => recordTube()}>{t('tools.scan.packet.checkTube')}</button>
             </div>
             {tubeResult && !tubeResult.ok && <div className="msg err" data-testid="packet-tube-error">{tubeResult.reason}</div>}
-            {tubeResult && tubeResult.ok && <div className="msg ok" data-testid="packet-tube-ok">✓ Tube {tubeScan} is listed on packet {packet.payload.pkg}.</div>}
+            {tubeResult && tubeResult.ok && <div className="msg ok" data-testid="packet-tube-ok">{t('tools.scan.packet.tubeOk', { id: tubeScan, pkg: packet.payload.pkg })}</div>}
             {packet.payload.ids.length > 1 && missingTubes.length > 0 && (
               <button className="btn btn-teal btn-sm" type="button" data-testid="packet-scan-next" style={{ marginTop: 8 }}
                 onClick={() => { if (Capacitor.isNativePlatform()) startNativeScan(); else if (!camOn) startCam(); }}>
-                📷 Scan Next Tube (remaining {missingTubes.length})
+                {t('tools.scan.packet.scanNext', { count: missingTubes.length })}
               </button>
             )}
             {!allMatched && showMissingConfirm && (
               <label className="checkrow" style={{ marginTop: 8 }} data-testid="packet-missing-row">
                 <input type="checkbox" data-testid="packet-missing-ack" checked={missingAck} onChange={e => setMissingAck(e.target.checked)} />
-                <span>Cold box is missing tube(s) <span className="hash-mono">{missingTubes.join(', ')}</span> — flag for supervisor review.</span>
+                <span>{t('tools.scan.packet.missingPrefix')} <span className="hash-mono">{missingTubes.join(', ')}</span> {t('tools.scan.packet.missingSuffix')}</span>
               </label>
             )}
             <button className="btn btn-teal btn-sm" type="button" data-testid="packet-confirm-tube" onClick={confirmPacket}>
-              {allMatched ? 'Confirm packet — all tubes matched' : 'Confirm packet'}
+              {allMatched ? t('tools.scan.packet.confirmAll') : t('tools.scan.packet.confirm')}
             </button>
           </div>
         )}
@@ -417,26 +419,27 @@ export function ScannerModal({ open, onClose, expectedStage, onVerified, signKey
 
 /* ============ Printable PHC tube label ============ */
 export function PrintLabelModal({ spec, onClose }) {
+  const { t, locale } = useI18n();
   if (!spec) return null;
   return (
-    <div className="modal-backdrop no-print-wrap" role="dialog" aria-label="Print specimen label">
+    <div className="modal-backdrop no-print-wrap" role="dialog" aria-label={t('tools.print.aria')}>
       <div className="modal-card">
         <div id="print-sheet">
-          <div className="print-head">sample_setu · PHC Specimen Tube Label</div>
+          <div className="print-head">{t('tools.print.head')}</div>
           <RealBarcode text={spec.id} height={58} />
           <div className="print-id">{spec.id}</div>
           <table className="print-table"><tbody>
-            <tr><td>Test Type</td><td>{spec.testType}</td></tr>
-            <tr><td>PHC Origin</td><td>{spec.phc}</td></tr>
-            <tr><td>Collection Time</td><td>{new Date(spec.collectedAt).toLocaleString()}</td></tr>
-            <tr><td>Patient (pseudonym)</td><td>{spec.patCode}</td></tr>
-            <tr><td>Assigned Lab</td><td>{spec.assignedLab || 'District Lab'}</td></tr>
-            <tr><td>Volume</td><td>{spec.volumeMl ? `${spec.volumeMl} mL` : 'pending pre-seal check'}</td></tr>
+            <tr><td>{t('tools.print.testType')}</td><td>{spec.testType}</td></tr>
+            <tr><td>{t('tools.print.phcOrigin')}</td><td>{spec.phc}</td></tr>
+            <tr><td>{t('tools.print.collectionTime')}</td><td>{new Date(spec.collectedAt).toLocaleString(locale)}</td></tr>
+            <tr><td>{t('tools.print.patient')}</td><td>{spec.patCode}</td></tr>
+            <tr><td>{t('tools.print.assignedLab')}</td><td>{spec.assignedLab || t('tools.print.districtLab')}</td></tr>
+            <tr><td>{t('tools.print.volume')}</td><td>{spec.volumeMl ? t('tools.print.volumeMl', { volume: spec.volumeMl }) : t('tools.print.volumePending')}</td></tr>
           </tbody></table>
         </div>
         <div className="no-print" style={{ display: 'flex', gap: 10, marginTop: 16 }}>
-          <button className="btn btn-teal" onClick={() => window.print()}>Print label</button>
-          <button className="btn btn-outline" onClick={onClose}>Close</button>
+          <button className="btn btn-teal" onClick={() => window.print()}>{t('tools.print.printLabel')}</button>
+          <button className="btn btn-outline" onClick={onClose}>{t('common.close')}</button>
         </div>
       </div>
     </div>
@@ -444,7 +447,7 @@ export function PrintLabelModal({ spec, onClose }) {
 }
 
 /* ============ Guided 60-second Judge Demo (never bypasses real logic) ============ */
-function stepsFor(scenario, state) {
+function stepsFor(scenario, state, t) {
   const byId = id => state.specimens.find(s => s.id === id);
   if (scenario === 'A') {
     const pre = byId('BC-00410') || state.specimens.find(s => s.status === 'COLLECTED' && s.preSealConfirmed) || state.specimens[0];
@@ -455,13 +458,13 @@ function stepsFor(scenario, state) {
     return {
       target: s,
       steps: [
-        { label: 'Collect + pre-seal check at PHC (volume ≥ minimum, cold pack, seal intact)', done: true, cta: null },
-        { label: s?.handoffStage === 1 ? 'Courier: enter the TOTP the collector issued (or scan QR)' : 'Collector issues TOTP → switch to Courier → accept handoff', done: cur >= 2, cta: { role: s?.handoffStage === 1 ? 'courier' : 'collector', tab: 'specimens', text: 'Next: open handoff as ' + (s?.handoffStage === 1 ? 'Courier' : 'PHC Collector') } },
-        { label: 'Go OFFLINE → courier temp reading → stage-2 TOTP → Lab Technician accepts (queued locally)', done: cur >= 3, cta: { role: 'courier', tab: 'specimens', offline: true, text: 'Next: Courier + Offline mode' } },
-        { label: 'Go Online & Sync, then Lab QC Accept', done: cur >= 4, cta: { role: 'labtech', tab: 'specimens', onlineSync: true, text: 'Next: Lab Technician — Online & Sync, QC Accept' } },
-        { label: 'Lab Technician enters result & locks it (edit-proof)', done: cur >= 5, cta: { role: 'labtech', tab: 'specimens', text: 'Next: lock the result' } },
-        { label: 'Authorising Pathologist sign-off (separate 2FA role)', done: cur >= 6, cta: { role: 'pathologist', tab: 'specimens', text: 'Next: Pathologist authorises' } },
-        { label: 'Patient verifies with barcode + patient code — AUTHORISED report shown', done: st === 'AUTHORISED', cta: { role: 'pathologist', tab: 'verify', text: 'Next: Patient verification' } },
+        { label: t('tools.guide.a1'), done: true, cta: null },
+        { label: s?.handoffStage === 1 ? t('tools.guide.a2courier') : t('tools.guide.a2collector'), done: cur >= 2, cta: { role: s?.handoffStage === 1 ? 'courier' : 'collector', tab: 'specimens', text: s?.handoffStage === 1 ? t('tools.guide.a2ctaCourier') : t('tools.guide.a2ctaCollector') } },
+        { label: t('tools.guide.a3'), done: cur >= 3, cta: { role: 'courier', tab: 'specimens', offline: true, text: t('tools.guide.a3cta') } },
+        { label: t('tools.guide.a4'), done: cur >= 4, cta: { role: 'labtech', tab: 'specimens', onlineSync: true, text: t('tools.guide.a4cta') } },
+        { label: t('tools.guide.a5'), done: cur >= 5, cta: { role: 'labtech', tab: 'specimens', text: t('tools.guide.a5cta') } },
+        { label: t('tools.guide.a6'), done: cur >= 6, cta: { role: 'pathologist', tab: 'specimens', text: t('tools.guide.a6cta') } },
+        { label: t('tools.guide.a7'), done: st === 'AUTHORISED', cta: { role: 'pathologist', tab: 'verify', text: t('tools.guide.a7cta') } },
       ],
     };
   }
@@ -472,20 +475,21 @@ function stepsFor(scenario, state) {
   return {
     target: s,
     steps: [
-      { label: 'Courier → Lab TOTP receipt (BC-00411 already carries an 11.3°C excursion flag)', done: ['RECEIVED','QC_ACCEPTED','REJECTED','QUARANTINED','RESULT_LOCKED'].includes(st) || !!fresh, cta: { role: 'courier', tab: 'specimens', text: 'Next: receive as Courier → Lab' } },
-      { label: "Lab QC Reject with reason 'Temperature excursion' — barcode becomes terminal", done: st === 'REJECTED' || !!fresh, cta: { role: 'labtech', tab: 'specimens', text: 'Next: QC Reject (Lab Technician)' } },
-      { label: 'Attempt Authorise as Pathologist — structurally locked: no authorise path exists for REJECTED', done: st === 'REJECTED' || !!fresh, cta: { role: 'pathologist', tab: 'specimens', text: 'Next: try as Pathologist (locked)' } },
-      { label: 'Supervising Clinician orders Recollection (new linked tube)', done: !!fresh, cta: { role: 'supervisor', tab: 'specimens', text: 'Next: order recollection (MO)' } },
-      { label: 'Patient Verify on the OLD barcode refuses — no false report; confirm pre-seal on the NEW tube', done: !!fresh && (fresh.preSealConfirmed || fresh.status !== 'COLLECTED'), cta: { role: 'collector', tab: 'verify', text: 'Next: verify old barcode refuses' } },
+      { label: t('tools.guide.b1'), done: ['RECEIVED','QC_ACCEPTED','REJECTED','QUARANTINED','RESULT_LOCKED'].includes(st) || !!fresh, cta: { role: 'courier', tab: 'specimens', text: t('tools.guide.b1cta') } },
+      { label: t('tools.guide.b2'), done: st === 'REJECTED' || !!fresh, cta: { role: 'labtech', tab: 'specimens', text: t('tools.guide.b2cta') } },
+      { label: t('tools.guide.b3'), done: st === 'REJECTED' || !!fresh, cta: { role: 'pathologist', tab: 'specimens', text: t('tools.guide.b3cta') } },
+      { label: t('tools.guide.b4'), done: !!fresh, cta: { role: 'supervisor', tab: 'specimens', text: t('tools.guide.b4cta') } },
+      { label: t('tools.guide.b5'), done: !!fresh && (fresh.preSealConfirmed || fresh.status !== 'COLLECTED'), cta: { role: 'collector', tab: 'verify', text: t('tools.guide.b5cta') } },
     ],
   };
 }
 
 export function JudgeGuide({ S, setTab, selectSpecimen }) {
+  const { t } = useI18n();
   const { state } = S;
   const [open, setOpen] = useState(true);
   const [scenario, setScenario] = useState(null);
-  const { target, steps } = scenario ? stepsFor(scenario, state) : { target: null, steps: [] };
+  const { target, steps } = scenario ? stepsFor(scenario, state, t) : { target: null, steps: [] };
   const currentIdx = steps.findIndex(s => !s.done);
   const applyCta = (cta) => {
     if (!cta) return;
@@ -497,24 +501,26 @@ export function JudgeGuide({ S, setTab, selectSpecimen }) {
   };
   const start = (sc) => {
     setScenario(sc);
-    const { target: t } = stepsFor(sc, state);
-    if (t) selectSpecimen(t.id);
+    const { target: tg } = stepsFor(sc, state, t);
+    if (tg) selectSpecimen(tg.id);
     S.setRole('collector'); setTab('specimens');
   };
   return (
     <div className="guide-bar" data-testid="judge-guide">
       <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-        <strong>🎯 Judge Demo Guide</strong>
-        <span className="small muted">60-second walkthroughs — the guide only sets role/tab/mode; every TOTP, QC and signature step is the real logic.</span>
+        <strong>🎯 {t('tools.guide.title')}</strong>
+        <span className="small muted">{t('tools.guide.sub')}</span>
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn btn-teal btn-sm" data-testid="guide-start-a" onClick={() => start('A')}>▶ Scenario A: Offline Happy Path</button>
-          <button className="btn btn-outline btn-sm" data-testid="guide-start-b" onClick={() => start('B')}>▶ Scenario B: Rejection &amp; Recovery</button>
-          <button className="btn btn-outline btn-sm" data-testid="judge-guide-toggle" onClick={() => setOpen(o => !o)}>{open ? 'Hide guide' : 'Show guide'}</button>
+          <button className="btn btn-teal btn-sm" data-testid="guide-start-a" onClick={() => start('A')}>▶ {t('tools.guide.scenarioA')}</button>
+          <button className="btn btn-outline btn-sm" data-testid="guide-start-b" onClick={() => start('B')}>▶ {t('tools.guide.scenarioB')}</button>
+          <button className="btn btn-outline btn-sm" data-testid="judge-guide-toggle" onClick={() => setOpen(o => !o)}>{open ? t('tools.guide.hide') : t('tools.guide.show')}</button>
         </span>
       </div>
       {open && scenario && target && (
         <div style={{ marginTop: 10 }}>
-          <div className="small" style={{ fontWeight: 700 }}>Scenario {scenario} — specimen <span className="hash-mono">{target.id}</span> · {target.patCode} · now: {target.status.replace(/_/g, ' ')}</div>
+          <div className="small" style={{ fontWeight: 700 }}>
+            {t('tools.guide.scenarioPrefix', { scenario })} <span className="hash-mono">{target.id}</span> · {target.patCode} · {t('tools.guide.now')}: {t(`status.${target.status}`, null, target.status.replace(/_/g, ' '))}
+          </div>
           <ol className="guide-steps">
             {steps.map((s, i) => (
               <li key={i} className={i === currentIdx ? 'current' : ''} data-guide-step={i}>
@@ -523,10 +529,10 @@ export function JudgeGuide({ S, setTab, selectSpecimen }) {
               </li>
             ))}
           </ol>
-          {currentIdx === -1 && <div className="msg ok" style={{ marginTop: 8 }}>Scenario {scenario} complete — every step above was executed through the real custody logic.</div>}
+          {currentIdx === -1 && <div className="msg ok" style={{ marginTop: 8 }}>{t('tools.guide.complete', { scenario })}</div>}
         </div>
       )}
-      {open && !scenario && <p className="small muted" style={{ margin: '8px 0 0' }}>Pick a scenario: A walks a specimen PHC→courier (offline)→lab→authorised→patient-verified; B walks an excursion specimen to QC rejection, the authorisation lock, and supervisor recollection.</p>}
+      {open && !scenario && <p className="small muted" style={{ margin: '8px 0 0' }}>{t('tools.guide.pick')}</p>}
     </div>
   );
 }

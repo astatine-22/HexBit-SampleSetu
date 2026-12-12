@@ -10,3 +10,4 @@ android/local.properties
 .DS_Store
 *.log
 stage.txt
+.env
