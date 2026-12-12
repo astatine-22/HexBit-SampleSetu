@@ -40,7 +40,8 @@ const serverEnv = {
   AUTO_APPROVE_FACILITIES: process.env.AUTO_APPROVE_FACILITIES ?? 'true',
 };
 const children = [
-  spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], { cwd: ROOT, stdio: 'inherit', env: serverEnv }),
+  // --env-file-if-exists: load .env (CHATBOT_API_KEY, secrets) when present, no error otherwise.
+  spawn(process.execPath, ['--env-file-if-exists=.env', path.join(ROOT, 'server', 'index.js')], { cwd: ROOT, stdio: 'inherit', env: serverEnv }),
   spawn(viteCmd, viteArgs, { cwd: ROOT, stdio: 'inherit' }),
 ];
 

@@ -22,6 +22,7 @@ import {
 } from './security.js';
 import { createMetrics, queueGauges, renderPrometheus } from './metrics.js';
 import { logRequest, newReqId, setLogSink } from './logger.js';
+import { validateChatBody, chatCompletion } from './chatbot.js';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 /** Resolved per call so DIST_DIR can be overridden at runtime (tests/deploys). */
@@ -219,6 +220,7 @@ export function createServer(pool, opts = {}) {
   const loginLimiter = opts.loginLimiter || createRateLimiter({ limit: 10, windowMs: 15 * 60_000, now: nowFn });
   const lookupLimiter = opts.lookupLimiter || createRateLimiter({ limit: 20, windowMs: 5 * 60_000, now: nowFn });
   const smsLimiter = opts.smsLimiter || createRateLimiter({ limit: 30, windowMs: 5 * 60_000, now: nowFn });
+  const chatLimiter = opts.chatLimiter || createRateLimiter({ limit: 20, windowMs: 5 * 60_000, now: nowFn });
   const twoFa = opts.twoFaLockout || createTwoFaLockout({ now: nowFn });
   const env = opts.env || process.env;
 
@@ -304,6 +306,27 @@ export function createServer(pool, opts = {}) {
                   registration_regime, registration_status, last_verified_date, hfr_id, bmw_cbwtf_tieup, created_at
              FROM facilities ORDER BY facility_id`)).rows;
         sendJson(res, 200, { facilities: rows });
+        return;
+      }
+
+      // ---- Help chatbot: grounded answers about the portal (no PII, no live lookups) ----
+      if (req.method === 'POST' && url.pathname === '/api/chat') {
+        // Rate limit first so abuse costs nothing upstream; the provider key
+        // never leaves this process (read from env, not the request).
+        const cl = chatLimiter.hit(`chat:ip:${clientIp(req)}`);
+        if (!cl.allowed) { tooMany(res, req, cl.retryAfterSec, { error: 'too many chat messages — try again later' }); return; }
+        let b; try { b = await readJson(req); }
+        catch (e) { sendJson(res, e.code === 'BODY_TOO_LARGE' ? 413 : 400, { error: e.code === 'BODY_TOO_LARGE' ? 'payload too large' : 'invalid JSON' }); return; }
+        const v = validateChatBody(b);
+        if (!v.ok) { sendJson(res, 400, { error: v.error }); return; }
+        try {
+          const { reply } = await chatCompletion({ env, message: v.message, history: v.history, lang: v.lang, fetchImpl: opts.chatFetch || null });
+          sendJson(res, 200, { reply });
+        } catch (e) {
+          if (e.code === 'CHAT_NOT_CONFIGURED') { sendJson(res, 503, { error: 'chat assistant is not configured on this server (missing CHATBOT_API_KEY)' }); return; }
+          if (e.code === 'CHAT_UPSTREAM') { sendJson(res, 502, { error: 'chat assistant is temporarily unavailable — please try again shortly' }); return; }
+          sendJson(res, 500, { error: 'chat assistant failed' });
+        }
         return;
       }
 
@@ -1103,6 +1126,51 @@ export function createServer(pool, opts = {}) {
           if (status !== 200) { smsReply(status === 422 ? 409 : status, body.rejected?.map(r => r.reason).join('; ') || 'rejected'); return; }
           smsReply(200, `OK ${id} ${wire.event_type} recorded.`);
         } finally { client.release(); }
+        return;
+      }
+
+      // ---- Diagnostic To-Do Checklist (clinical task state; RBAC-gated) ----
+      // Never touches the hash-chained custody ledger; each row is attributed
+      // to the signed-in clinician with a timestamp. COURIER / DISTRICT_ADMIN
+      // are refused (clinical test names + unredacted checklist stay clinical).
+      const checklistAllowed = (u) => ['LAB_TECH', 'PATHOLOGIST', 'SUPERVISOR_MO'].includes(u.role);
+      if (req.method === 'POST' && url.pathname === '/api/checklist') {
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        if (!checklistAllowed(user)) { sendJson(res, 403, { error: 'diagnostic checklist is restricted to LAB_TECH / PATHOLOGIST / SUPERVISOR_MO' }); return; }
+        let b; try { b = await readJson(req); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
+        const specimen_id = String(b.specimen_id || '').trim().toUpperCase();
+        const item_id = String(b.item_id || '').trim();
+        const kind = b.kind === 'custom' ? 'custom' : 'manual';
+        const label = String(b.label || '').trim();
+        const done = b.done === true;
+        if (!specimen_id || !item_id) { sendJson(res, 400, { error: 'specimen_id and item_id required' }); return; }
+        if (kind === 'custom' && !label) { sendJson(res, 400, { error: 'custom checklist items need a label' }); return; }
+        if (label.length > 200) { sendJson(res, 400, { error: 'label must be 200 characters or fewer' }); return; }
+        if (item_id.length > 80) { sendJson(res, 400, { error: 'item_id must be 80 characters or fewer' }); return; }
+        await pool.query(
+          `INSERT INTO diagnostic_todo_items
+             (specimen_id, item_id, kind, label, done, done_by, done_role, done_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,COALESCE($8,NOW()),NOW())
+           ON CONFLICT (specimen_id, item_id) DO UPDATE SET
+             kind=EXCLUDED.kind, label=EXCLUDED.label, done=EXCLUDED.done,
+             done_by=EXCLUDED.done_by, done_role=EXCLUDED.done_role,
+             done_at=COALESCE(EXCLUDED.done_at, diagnostic_todo_items.done_at),
+             updated_at=NOW()`,
+          [specimen_id, item_id, kind, label, done, user.email, user.role,
+            b.done_at && Number.isFinite(Date.parse(b.done_at)) ? new Date(b.done_at).toISOString() : null]);
+        sendJson(res, 200, { ok: true, specimen_id, item_id, done, done_by: user.email, done_role: user.role });
+        return;
+      }
+      const checklistMatch = url.pathname.match(/^\/api\/checklist\/([^/]+)$/);
+      if (req.method === 'GET' && checklistMatch) {
+        const user = await userFromRequest(pool, req);
+        if (!user) { sendJson(res, 401, { error: 'missing/invalid Bearer token' }); return; }
+        if (!checklistAllowed(user)) { sendJson(res, 403, { error: 'diagnostic checklist is restricted to LAB_TECH / PATHOLOGIST / SUPERVISOR_MO' }); return; }
+        const specimen_id = decodeURIComponent(checklistMatch[1]).toUpperCase();
+        const { rows } = await pool.query(
+          'SELECT item_id, kind, label, done, done_by, done_role, done_at FROM diagnostic_todo_items WHERE specimen_id=$1 ORDER BY id ASC', [specimen_id]);
+        sendJson(res, 200, { specimen_id, items: rows });
         return;
       }
 

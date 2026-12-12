@@ -3,6 +3,7 @@ import * as D from './domain.js';
 import { signEventCanonical } from './codes.js';
 import { sha256Hex } from './sha256.js';
 import { buildSeedPatients, LEGACY_PATIENT_CODES } from '../../server/data/seedPatients.js';
+import { toggleChecklistItem, addCustomChecklistItem, checklistApplies, canUseDiagnosticChecklist, buildDiagnosticChecklist, checklistProgress, pendingDiagnosisQueue } from './diagnosticChecklist.js';
 
 export const SERVER_ROLE = { collector: 'PHC_STAFF', courier: 'COURIER', labtech: 'LAB_TECH', pathologist: 'PATHOLOGIST', supervisor: 'SUPERVISOR_MO', auditor: 'DISTRICT_ADMIN' };
 
@@ -111,7 +112,15 @@ function secureRandom() {
 }
 
 const KEY = 'sample_setu.v2';
+const CHECKLIST_QUEUE_KEY = 'sample_setu.checklist.v1';
 const Ctx = createContext(null);
+
+function loadChecklistQueue() {
+  try {
+    const a = JSON.parse(localStorage.getItem(CHECKLIST_QUEUE_KEY) || '[]');
+    return Array.isArray(a) ? a.filter(x => x && x.specimen_id && x.item_id).slice(0, 500) : [];
+  } catch { return []; }
+}
 
 function load() {
   let st;
@@ -136,12 +145,14 @@ export function StoreProvider({ children }) {
   const [pendingAuth, setPendingAuth] = useState(null); // PATHOLOGIST step-up challenge (token held until TOTP)
   const [patients, setPatients] = useState(loadPatients); // bounded local patient cache (max 500)
   const [pendingPatients, setPendingPatients] = useState(loadPendingPatients); // offline intake queue
+  const [pendingChecklist, setPendingChecklist] = useState(loadChecklistQueue); // offline diagnostic to-do queue
   const pendingTotpRef = useRef(null);
   const setAuth = (a) => { setAuthState(a); try { a ? localStorage.setItem(AUTH_KEY, JSON.stringify(a)) : localStorage.removeItem(AUTH_KEY); } catch {} };
 
   useEffect(() => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {} }, [state]);
   useEffect(() => { try { localStorage.setItem(PATIENTS_KEY, JSON.stringify(D.capPatientCache(patients, MAX_CACHED_PATIENTS))); } catch {} }, [patients]);
   useEffect(() => { try { localStorage.setItem(PATIENT_QUEUE_KEY, JSON.stringify(pendingPatients)); } catch {} }, [pendingPatients]);
+  useEffect(() => { try { localStorage.setItem(CHECKLIST_QUEUE_KEY, JSON.stringify(pendingChecklist)); } catch {} }, [pendingChecklist]);
 
   // Strict session hydration: verify a cached session when the network is up,
   // but never throw away a valid offline session. No default user is ever
@@ -255,6 +266,17 @@ export function StoreProvider({ children }) {
       }
     };
     const role = state.role, actor = D.ROLES[role].actor;
+    // Diagnostic to-do attribution: prefer the signed-in staff identity.
+    const diagActor = () => auth?.user?.name || auth?.user?.email || actor;
+    const diagRole = () => (auth?.user?.role && Object.values(SERVER_ROLE).includes(auth.user.role))
+      ? Object.entries(SERVER_ROLE).find(([, v]) => v === auth.user.role)[0]
+      : role;
+    const pushChecklist = (specimenId, itemId, kind, label, done, doneAt) => {
+      setPendingChecklist(q => [
+        ...q.filter(x => !(x.specimen_id === specimenId && x.item_id === itemId)),
+        { specimen_id: specimenId, item_id: itemId, kind, label, done, done_at: doneAt },
+      ].slice(-500));
+    };
     const authPayload = (body) => ({ user: body.user, token: body.token, deviceId: body.device.device_id, secretHex: body.device.secret_hex, offline: false });
     const applyAuth = (a) => {
       setAuth(a);
@@ -265,6 +287,23 @@ export function StoreProvider({ children }) {
     const applyServerPatient = serverPatientToCache;
     const performSync = async (st) => {
       let patientNote = '';
+      // 0) Flush offline diagnostic to-do actions (clinical task state, NOT
+      //    custody events — the hash chain is untouched by checklist work).
+      if (st.online && auth?.token && pendingChecklist.length) {
+        const remaining = [];
+        for (const q of pendingChecklist) {
+          try {
+            const resp = await fetch('/api/checklist', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
+              signal: patientFetchSignal(),
+              body: JSON.stringify(q),
+            });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          } catch { remaining.push(q); }
+        }
+        if (remaining.length !== pendingChecklist.length) setPendingChecklist(remaining);
+      }
       // 1) Flush offline patient registrations BEFORE custody events. The
       //    encrypted intake row must exist before a COLLECTED event references it.
       let queue = pendingPatients;
@@ -608,8 +647,59 @@ export function StoreProvider({ children }) {
       reassign: (id, data) => run(() => D.reassign(state, id, data, actor, role), 'Reassignment recorded in the ledger (supervisor). The specimen stays in the pipeline under its new lab/courier.'),
       reconcile: () => run(() => D.reconcile(state), out => out.removed ? `Reconciled: ${out.removed} duplicate event packet(s) dropped by hash; chain re-sequenced. No specimen data changed.` : 'No duplicates found — every event hash is unique.'),
       duplicatePacket: () => run(() => D.simulateDuplicate(state), 'A duplicate sync packet arrived (same event hash twice — e.g. courier and PHC both synced offline). Verify chain will fail until you Reconcile.'),
+      /* ---- Diagnostic To-Do Checklist (clinical; offline-first, RBAC-gated) ---- */
+      canUseChecklist: canUseDiagnosticChecklist(role),
+      toggleDiagTodo: (specimenId, itemId, done) => {
+        if (!canUseDiagnosticChecklist(role)) {
+          setMsg({ kind: 'err', text: 'Diagnostic checklist actions require LAB_TECH, PATHOLOGIST or SUPERVISOR_MO.' });
+          return null;
+        }
+        const spec = state.specimens.find(s => s.id === specimenId);
+        if (!spec || !checklistApplies(spec)) {
+          setMsg({ kind: 'err', text: 'The diagnostic to-do list exists once the specimen is received at the lab.' });
+          return null;
+        }
+        const who = diagActor(), asRole = diagRole();
+        try {
+          const next = toggleChecklistItem(spec, itemId, { actor: who, role: asRole, done });
+          setState(s => ({ ...s, specimens: s.specimens.map(x => x.id === specimenId ? next : x) }));
+          const built = buildDiagnosticChecklist(next, { role: asRole });
+          const p = checklistProgress(built.items);
+          setMsg({ kind: 'ok', text: `To-do ${done ? 'completed' : 'reopened'} by ${who} (${SERVER_ROLE[asRole] || asRole}) — ${p.done}/${p.total} done.` });
+          pushChecklist(specimenId, itemId, 'manual', '', Boolean(done), new Date().toISOString());
+          return next;
+        } catch (e) {
+          setMsg({ kind: 'err', text: e.message });
+          return null;
+        }
+      },
+      addDiagTodo: (specimenId, label) => {
+        if (!canUseDiagnosticChecklist(role)) {
+          setMsg({ kind: 'err', text: 'Diagnostic checklist actions require LAB_TECH, PATHOLOGIST or SUPERVISOR_MO.' });
+          return null;
+        }
+        const spec = state.specimens.find(s => s.id === specimenId);
+        if (!spec || !checklistApplies(spec)) {
+          setMsg({ kind: 'err', text: 'The diagnostic to-do list exists once the specimen is received at the lab.' });
+          return null;
+        }
+        const who = diagActor(), asRole = diagRole();
+        try {
+          const next = addCustomChecklistItem(spec, label, { actor: who, role: asRole });
+          setState(s => ({ ...s, specimens: s.specimens.map(x => x.id === specimenId ? next : x) }));
+          const last = next.testChecklist.custom[next.testChecklist.custom.length - 1];
+          setMsg({ kind: 'ok', text: `Diagnostic follow-up added by ${who}: “${last.label}”` });
+          pushChecklist(specimenId, last.id, 'custom', last.label, false, last.doneAt);
+          return next;
+        } catch (e) {
+          setMsg({ kind: 'err', text: e.message });
+          return null;
+        }
+      },
+      diagChecklist: (spec) => buildDiagnosticChecklist(spec, { role }),
+      diagQueue: pendingDiagnosisQueue(state.specimens, { role }),
     };
-  }, [state, msg, otpSession, patients, pendingPatients, auth, pendingAuth]);
+  }, [state, msg, otpSession, patients, pendingPatients, pendingChecklist, auth, pendingAuth]);
 
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;
 }
